@@ -15,8 +15,10 @@
 #                           upscaling. The frame is the CPU's in every mode here (12 to 14 a second in the
 #                           opening rooms with any of them); the smaller scene keeps the card, which the heat
 #                           holds at half its clock, from being what a frame waits for
-#   -NoFrameGenReady        DLSS frame generation wants an RTX 40: on this card it is not made ready, and no part
-#                           of the card's memory is held back for it
+#   -FrameGen               two frames shown for each one rendered, by AMD's FSR 3 (DLSS frame generation wants an
+#                           RTX 40): 12 to 14 rendered, 25 to 27 shown. -NoFrameGen: without
+#   VICTORY_LEVELS_ON_DEMAND  1: the title's textures take the card's memory level by level, so that they fit
+#                           in 6 GB (see where it is set)
 #   VICTORY_AMBIENT_FLOOR   0.5: what faces away from the light (a face against a window) takes half of the
 #                           light around instead of a fifth (crates\victory-gpu\src\ambient.rs)
 #   VICTORY_LOG=warn        the layer's lines of numbers every second are left out while playing; with -Sample,
@@ -55,6 +57,11 @@ param(
     [string]$Log = '',
     # Without the making of pipelines that follows the title (see the end).
     [switch]$NoWarm,
+    # Without frame generation. With it (the default) two frames are shown for each one rendered: 12 to 14
+    # rendered here, 25 to 27 shown. DLSS frame generation wants an RTX 40, so on this card it is AMD's FSR 3
+    # (play-foxhound.ps1's -FgType auto), which needs AMD's two files (Get-AMD-FSR.cmd, about 30 MB from AMD's
+    # GitHub); without them the title runs as it does with this switch.
+    [switch]$NoFrameGen,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -107,7 +114,8 @@ if ($now -notmatch 'GpuPreference=2') {
     Write-Host "Windows' graphics preference for $victory set to high performance (the RTX)."
 }
 
-$passed = @{ Exe = $Exe; Build = $Build; Fps = $Fps; NoFrameGenReady = $true }
+$passed = @{ Exe = $Exe; Build = $Build; Fps = $Fps }
+if ($NoFrameGen) { $passed.NoFrameGenReady = $true } else { $passed.FrameGen = $true }
 if (-not $SeriesX) { $passed.SeriesS = $true }
 $More = $More.Clone()
 # play-foxhound.ps1 knows the modes down to performance; the layer itself knows ultraperformance too.
@@ -117,6 +125,12 @@ else { $passed.Dlss = $Dlss }
 if (-not $CardAwake -and -not $More.ContainsKey('VICTORY_CARD_AWAKE')) { $More.VICTORY_CARD_AWAKE = '' }
 if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE_WORKERS = "$PipelineWorkers" }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
+# A 6 GB card is full from the first room (5.1 of 5.2 GB, 11,000 textures waiting), and what waits is drawn
+# with whatever its slot held: the yard seen through a window was a tiled pattern. With the host copies of
+# the title's textures taking the card's memory level by level (play-foxhound.ps1 has that off, for 12 GB)
+# the window shows the yard, at the same frame rate with the card at two thirds. While the card was held at
+# half its clock for the heat (no cooling pad, 2026-11-27 afternoon) it took 80 to 95 ms a frame with this.
+if (-not $More.ContainsKey('VICTORY_LEVELS_ON_DEMAND')) { $More.VICTORY_LEVELS_ON_DEMAND = '1' }
 if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }
 if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
 $passed.More = $More
