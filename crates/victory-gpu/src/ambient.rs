@@ -128,8 +128,38 @@ fn parse(set: &str) -> Set {
 }
 
 fn set() -> Set {
+    if let Some((set, _)) = live() {
+        return set;
+    }
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
+}
+
+/// `VICTORY_AMBIENT_FILE=<file>`: what the file's first line says stands in
+/// for `VICTORY_AMBIENT` (and, with ` once` after it, for
+/// `VICTORY_AMBIENT_ONCE=1`), read again every second, so that settings are
+/// compared in one scene of one run, seconds apart. Between two runs the
+/// title's hour has moved on, and a picture of each says more of the sun than
+/// of the setting: the same window, which no setting here touches, was 147
+/// and 159 of 255 in two runs (2026-11-27).
+fn live() -> Option<(Set, bool)> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let file = FILE.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FILE").map(Into::into)).as_ref()?;
+    type Read = Option<(std::time::Instant, Option<(Set, bool)>)>;
+    static READ: Mutex<Read> = Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some((at, value)) = *read
+        && now.duration_since(at).as_secs_f32() < 1.0
+    {
+        return value;
+    }
+    let value = std::fs::read_to_string(file).ok().and_then(|text| {
+        let line = text.lines().next()?.trim();
+        Some((parse(line.trim_end_matches(" once")), line.ends_with(" once")))
+    });
+    *read = Some((now, value));
+    value
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
@@ -177,6 +207,9 @@ fn specular() -> Option<Specular> {
 /// surface's own (lamps) is counted down as well where the stand-in raised
 /// it: shortcut, no albedo to tell the two apart.
 fn once() -> bool {
+    if let Some((_, once)) = live() {
+        return once;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
 }
