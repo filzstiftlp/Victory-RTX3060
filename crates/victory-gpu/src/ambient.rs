@@ -191,6 +191,23 @@ fn air() -> f32 {
     })
 }
 
+/// The least a surface takes of the light around it, whichever way it faces
+/// (`VICTORY_AMBIENT_FLOOR=<share>`, 0 to 1; 0.2 unless set).
+///
+/// The estimate is directional: a surface that faces away from the bright
+/// part of the picture takes less of it, down to this share of the mean. At
+/// 0.2 a face seen against a window is black, and so is what stands between
+/// the camera and the light: the walls behind the camera, which the picture
+/// does not show and the estimate therefore counts for a fifth, are what
+/// lights them in the title. `scripts\play-3060.ps1` sets 0.5.
+fn least() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite()).map_or(0.2, |v| v.clamp(0.0, 1.0))
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -458,7 +475,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    // (LEAST: `VICTORY_AMBIENT_FLOOR`, put in front of this source.)
+    found = clamp(found, LEAST * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -518,7 +536,11 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n#define LEAST {:.4}\n{SOURCE}", least()),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

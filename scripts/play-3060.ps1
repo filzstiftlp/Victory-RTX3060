@@ -11,9 +11,17 @@
 #   -SeriesS                the title's small profile: 1920x1080 out, which is the panel's size, and a third of
 #                           the Series X profile's memory on the card. A 6 GB card cannot hold the other.
 #   -Dlss                   the scene's size under that output: quality 1280x720, balanced 1114x626, performance
-#                           960x540, ultraperformance 640x360; off is the title's own upscaling
+#                           960x540 (what this starts with), ultraperformance 640x360; off is the title's own
+#                           upscaling. The frame is the CPU's in every mode here (12 to 14 a second in the
+#                           opening rooms with any of them); the smaller scene keeps the card, which the heat
+#                           holds at half its clock, from being what a frame waits for
 #   -NoFrameGenReady        DLSS frame generation wants an RTX 40: on this card it is not made ready, and no part
 #                           of the card's memory is held back for it
+#   VICTORY_AMBIENT_FLOOR   0.5: what faces away from the light (a face against a window) takes half of the
+#                           light around instead of a fifth (crates\victory-gpu\src\ambient.rs)
+#   VICTORY_LOG=warn        the layer's lines of numbers every second are left out while playing; with -Sample,
+#                           or -Log info, they are written (the measurements are read from them)
+#   a warm that is running  (scripts\warm-all.ps1) is stopped first: it goes on where it was at its next start
 #   the RTX, not the Iris   the layer makes its device on the system's first adapter, which on a laptop is the
 #                           one the panel hangs on. Windows puts the card first for a program whose graphics
 #                           preference says "high performance": that is set here for the layer's own program
@@ -23,17 +31,39 @@
 # The laptop has to be on its charger: on battery the card and the CPU are held to a fraction.
 param(
     [string]$Exe,
-    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'balanced',
+    [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'performance',
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [ValidateRange(1, 1000)][int]$Fps = 1000,
     # The Series X profile after all (2560x1440 out, about 8 GB of the card's memory: for a bigger card).
     [switch]$SeriesX,
+    # play-foxhound.ps1 keeps the card busy between submissions so that its clocks stay up
+    # (VICTORY_CARD_AWAKE). In this laptop the card and the CPU share their cooling and the firmware holds both
+    # down for the heat (the card from 86 degrees, the CPU to under 2 GHz): the watts that keep an idle card
+    # awake are taken from the CPU thread a frame waits for. Off here; -CardAwake puts it back.
+    [switch]$CardAwake,
+    # Threads that make pipelines while playing. The layer's own count is two thirds of the CPU's threads, 13
+    # here: with a scene's new pipelines queued they filled the CPU, its clocks fell to 1.5 GHz and the frame
+    # rate to 3 a second until they were done. Fewer take longer over the queue and leave the frame its clocks.
+    [ValidateRange(1, 16)][int]$PipelineWorkers = 6,
     # A file to note the window's title in every five seconds (frame rate, frame time, draws), with the
     # process's memory, what the PC has left, and the card's load, memory and temperature.
     [string]$Sample = '',
+    # What the layer logs (VICTORY_LOG). Empty: warnings only, or everything with -Sample.
+    [string]$Log = '',
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+
+# A warm that is making pipelines ahead keeps every CPU thread busy: not beside the title.
+$warming = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match '\swarm(\s|$)' })
+if ($warming) {
+    Write-Host "Stopping the warm that is running ($($warming.Count) processes); scripts\warm-all.ps1 goes on with it later."
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'warm-all\.ps1' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    $warming | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 2
+}
 
 if (-not $Exe) {
     # The game folder: VICTORY_GAME_DIR, else game_dir in victory.toml (VICTORY_CONFIG: another file).
@@ -74,19 +104,42 @@ if ($now -notmatch 'GpuPreference=2') {
 
 $passed = @{ Exe = $Exe; Build = $Build; Fps = $Fps; NoFrameGenReady = $true }
 if (-not $SeriesX) { $passed.SeriesS = $true }
+$More = $More.Clone()
 # play-foxhound.ps1 knows the modes down to performance; the layer itself knows ultraperformance too.
-if ($Dlss -eq 'ultraperformance') { $passed.Dlss = 'performance'; $More = $More.Clone(); $More.VICTORY_DLSS_MODE = 'ultraperformance' }
+if ($Dlss -eq 'ultraperformance') { $passed.Dlss = 'performance'; $More.VICTORY_DLSS_MODE = 'ultraperformance' }
 else { $passed.Dlss = $Dlss }
+# (An empty value takes a switch of play-foxhound.ps1's out.)
+if (-not $CardAwake -and -not $More.ContainsKey('VICTORY_CARD_AWAKE')) { $More.VICTORY_CARD_AWAKE = '' }
+if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE_WORKERS = "$PipelineWorkers" }
+if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
+if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }
+if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
 $passed.More = $More
 
 $job = $null
 if ($Sample) {
     $job = Start-Job -ArgumentList $Sample -ScriptBlock {
         param($file)
+        $before = $null
+        $clock = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             Start-Sleep -Seconds 5
             $p = Get-Process victory -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -Last 1
-            if (-not $p) { continue }
+            if (-not $p) { $before = $null; continue }
+            # How many CPU threads the layer kept busy since the last look, how busy the whole PC is, and its
+            # clocks against the nominal one (over 100: turbo; well under it under load: the heat holds them down).
+            $cpu = ''
+            try {
+                $spent = $p.TotalProcessorTime.TotalSeconds
+                $seconds = $clock.Elapsed.TotalSeconds
+                $clock.Restart()
+                if ($null -ne $before -and $seconds -gt 0) {
+                    $all = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'" -ErrorAction Stop
+                    $cpu = ' | cpu {0:0.0} threads busy, PC {1}% busy, clocks {2}%' -f (($spent - $before) / $seconds),
+                        $all.PercentProcessorTime, $all.PercentProcessorPerformance
+                }
+                $before = $spent
+            } catch {}
             $memory = ''
             try {
                 $os = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory -ErrorAction Stop
@@ -94,8 +147,10 @@ if ($Sample) {
                     ($p.WorkingSet64 / 1MB), $os.AvailableMBytes, $os.PagesPersec
             } catch {}
             $card = ''
-            try { $card = ' | card ' + ((& nvidia-smi --query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw --format=csv,noheader) -join ' ') } catch {}
-            Add-Content -LiteralPath $file -Value "$(Get-Date -Format 'HH:mm:ss') $($p.MainWindowTitle)$memory$card" -Encoding utf8
+            # The card: how busy, its memory in use, degrees, watts, its clock, and whether the driver is holding
+            # the clock down for the heat ("Active": on this laptop it does from 86 degrees, at about half the watts).
+            try { $card = ' | card ' + ((& nvidia-smi --query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw,clocks.current.graphics,clocks_throttle_reasons.sw_thermal_slowdown --format=csv,noheader) -join ' ') } catch {}
+            Add-Content -LiteralPath $file -Value "$(Get-Date -Format 'HH:mm:ss') $($p.MainWindowTitle)$cpu$memory$card" -Encoding utf8
         }
     }
 }
