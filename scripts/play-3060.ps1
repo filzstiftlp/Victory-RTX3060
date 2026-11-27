@@ -125,6 +125,13 @@ else { $passed.Dlss = $Dlss }
 if (-not $CardAwake -and -not $More.ContainsKey('VICTORY_CARD_AWAKE')) { $More.VICTORY_CARD_AWAKE = '' }
 if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE_WORKERS = "$PipelineWorkers" }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
+# The estimate of the indirect light: twice one bounce of the title's own light, with the estimate's light not
+# counted again as it comes back (VICTORY_AMBIENT_ONCE), in place of play-foxhound.ps1's 0.8 with it counted.
+# At 0.8, and at 1, a figure against a window stayed a black shape: where the title's own light is the larger
+# the estimate changes nothing. At 2.5 with one bounce the figure was a third brighter (68 of 255 against 52)
+# and nothing burnt out, in the opening room; 2 is that with room to spare for pale rooms, not looked at yet.
+if (-not $More.ContainsKey('VICTORY_AMBIENT')) { $More.VICTORY_AMBIENT = '2' }
+if (-not $More.ContainsKey('VICTORY_AMBIENT_ONCE')) { $More.VICTORY_AMBIENT_ONCE = '1' }
 # A 6 GB card is full from the first room (5.1 of 5.2 GB, 11,000 textures waiting), and what waits is drawn
 # with whatever its slot held: the yard seen through a window was a tiled pattern. With the host copies of
 # the title's textures taking the card's memory level by level (play-foxhound.ps1 has that off, for 12 GB)

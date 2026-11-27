@@ -405,6 +405,38 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef FLAT
+RWTexture2D<float3> reflected : register(u0);
+// For a variant of the miss program that is given no depth of the picture
+// (its rays' image alone is known): no reflected direction can be made of
+// it, so each texel takes the light around its place on the picture, as the
+// points of the frame before have it, in place of the sky's.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_flat(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 g = (float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float3 all = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float wgt = (k & 1 ? f.x : 1 - f.x) * (k >> 1 ? f.y : 1 - f.y);
+        uint at0 = (q.y * PX + q.x) * 3;
+        all += wgt * float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    }
+    float3 found = lerp(all, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -525,6 +557,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    flat: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -561,6 +594,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let flat = pipeline("FLAT", s!("reflect_flat"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -571,6 +605,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        flat,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -608,6 +643,10 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// [`Role::Miss`] with no depth of the picture among the program's
+    /// tables: `depth` is any texture view of them (not read), and each texel
+    /// takes the light around its place on the picture, with no direction.
+    pub(crate) flat: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -616,6 +655,9 @@ struct Said {
     /// and those it left as they were: of water, and before a frame's
     /// light was kept (or no tables).
     ran: AtomicU64,
+    /// Those of them followed without a depth of the picture
+    /// ([`Views::flat`]).
+    flat: AtomicU64,
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
@@ -626,6 +668,7 @@ struct Said {
 
 static SAID_MISS: Said = Said {
     ran: AtomicU64::new(0),
+    flat: AtomicU64::new(0),
     frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
@@ -637,6 +680,9 @@ static SAID_MISS: Said = Said {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
+    /// Followed without a depth of the picture: the light around, with no
+    /// direction.
+    Flat(u32),
     Water,
     NotReady,
 }
@@ -650,8 +696,11 @@ pub(crate) fn note_miss(note: MissNote) {
     }
     let s = &SAID_MISS;
     match note {
-        MissNote::Ran(layer) => {
+        MissNote::Ran(layer) | MissNote::Flat(layer) => {
             s.ran.fetch_add(1, Relaxed);
+            if matches!(note, MissNote::Flat(_)) {
+                s.flat.fetch_add(1, Relaxed);
+            }
             s.layers.fetch_or(1 << layer.min(3), Relaxed);
             let frame = crate::frame::current();
             if s.last_frame.swap(frame, Relaxed) != frame {
@@ -686,12 +735,14 @@ pub(crate) fn note_miss(note: MissNote) {
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace), {} of them of a variant with no \
+         depth of the picture, by the light around with no direction; {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.flat.swap(0, Relaxed),
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
     );
@@ -778,6 +829,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            // (The points of the frame before: there is no depth to make
+            // them afresh of.)
+            Role::Miss if views.flat => run(&pass.flat, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.

@@ -3942,6 +3942,38 @@ impl State {
             Role::Radiance | Role::Air => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+            // A variant of the miss program that is given no depth of the
+            // picture: its rays' image is at its usual place and nothing of
+            // the picture's size is among its tables (Series S with the scene
+            // at half the output, program 06bb6e728c7c99bf: the image and two
+            // more textures of its own size, 480x270, R32_UINT and R32_FLOAT,
+            // and a 1x1 texture where the depth is otherwise). It was left as
+            // the title had it, the sky's light in every reflection indoors
+            // (eyes, glass): 1,749 dispatches of 1,771 in a session of five
+            // minutes (2026-11-27). No reflected direction can be made without
+            // a depth; the light around the texel's place on the picture is
+            // put in instead (`crate::ambient::Views::flat`).
+            if role == Role::Miss
+                && depth.is_none()
+                && let Some((of, at)) = image
+                && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && of.Format.0 == 26
+                && let Some((_, any)) =
+                    scan(ResourceType::Srv, &|d| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+            {
+                let ran = crate::ambient::after(list, role, &Views {
+                    image: at,
+                    depth: any,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    depth_size: [of.Width as u32, of.Height],
+                    flat: true,
+                });
+                if ran {
+                    crate::ambient::note_miss(MissNote::Flat(layer));
+                }
+                return ran;
+            }
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4014,6 +4046,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            flat: false,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
