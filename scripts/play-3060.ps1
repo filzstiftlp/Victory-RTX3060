@@ -21,7 +21,10 @@
 #                           light around instead of a fifth (crates\victory-gpu\src\ambient.rs)
 #   VICTORY_LOG=warn        the layer's lines of numbers every second are left out while playing; with -Sample,
 #                           or -Log info, they are written (the measurements are read from them)
-#   a warm that is running  (scripts\warm-all.ps1) is stopped first: it goes on where it was at its next start
+#   a warm that is running  (scripts\warm-all.ps1) is stopped first, and started again when the title ends: the
+#                           pipelines the title has created and that are not made yet are made ahead then, with
+#                           nothing to remember (-NoWarm: not)
+#   the title's process     is ended twenty seconds after its window went, if it has stayed
 #   the RTX, not the Iris   the layer makes its device on the system's first adapter, which on a laptop is the
 #                           one the panel hangs on. Windows puts the card first for a program whose graphics
 #                           preference says "high performance": that is set here for the layer's own program
@@ -50,6 +53,8 @@ param(
     [string]$Sample = '',
     # What the layer logs (VICTORY_LOG). Empty: warnings only, or everything with -Sample.
     [string]$Log = '',
+    # Without the making of pipelines that follows the title (see the end).
+    [switch]$NoWarm,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -116,15 +121,27 @@ if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }
 if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
 $passed.More = $More
 
-$job = $null
-if ($Sample) {
-    $job = Start-Job -ArgumentList $Sample -ScriptBlock {
+# Beside the title, a process of its own that looks every five seconds:
+# - Closing the title's window does not always end its process: it has stayed, without a window and with its
+#   17 GB of memory, until it was ended by hand (three times of five on 2026-11-27). Twenty seconds after the
+#   window went, the process is ended here.
+# - With -Sample, the numbers are noted.
+$job = Start-Job -ArgumentList $Sample -ScriptBlock {
         param($file)
         $before = $null
         $clock = [Diagnostics.Stopwatch]::StartNew()
+        $title = 0   # the title's process, once it has shown a window
+        $gone = 0    # looks since that window went
         while ($true) {
             Start-Sleep -Seconds 5
-            $p = Get-Process victory -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -Last 1
+            $shown = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if ($shown) { $title = $shown.Id; $gone = 0 }
+            elseif ($title -and (Get-Process -Id $title -ErrorAction SilentlyContinue)) {
+                $gone++
+                if ($gone -ge 4) { Stop-Process -Id $title -Force -ErrorAction SilentlyContinue; $title = 0; $gone = 0 }
+            }
+            if (-not $file) { continue }
+            $p = if ($shown) { $shown } else { Get-Process victory -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -Last 1 }
             if (-not $p) { $before = $null; continue }
             # How many CPU threads the layer kept busy since the last look, how busy the whole PC is, and its
             # clocks against the nominal one (over 100: turbo; well under it under load: the heat holds them down).
@@ -152,7 +169,15 @@ if ($Sample) {
             try { $card = ' | card ' + ((& nvidia-smi --query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw,clocks.current.graphics,clocks_throttle_reasons.sw_thermal_slowdown --format=csv,noheader) -join ' ') } catch {}
             Add-Content -LiteralPath $file -Value "$(Get-Date -Format 'HH:mm:ss') $($p.MainWindowTitle)$cpu$memory$card" -Encoding utf8
         }
-    }
 }
 try { & (Join-Path $PSScriptRoot 'play-foxhound.ps1') @passed }
 finally { if ($job) { Stop-Job $job; Remove-Job $job -Force } }
+
+# After the title: the pipelines it created and that are not made yet are made ahead, so that the next session
+# finds them (scripts\warm-all.ps1; the ones a session adds take minutes, all of them hours the first time).
+# It goes on where it was, this window can be closed at any time, and the next start of the title stops it.
+if (-not $NoWarm) {
+    Write-Host ''
+    Write-Host 'The title has ended. Making ahead the pipelines that are not made yet; close this window to stop it.'
+    & (Join-Path $PSScriptRoot 'warm-all.ps1')
+}
