@@ -1,5 +1,6 @@
-//! PlayStation 5 pads (DualSense, DualSense Edge) read straight from HID:
-//! they are not XInput devices, so without a remapper (Steam Input,
+//! PlayStation pads read straight from HID: PlayStation 5's (DualSense,
+//! DualSense Edge) and PlayStation 4's (DualShock 4, both models).
+//! They are not XInput devices, so without a remapper (Steam Input,
 //! DS4Windows) XInput never lists them. Reports can be USB or Bluetooth. A scan
 //! thread looks for new pads every [`SCAN`]; each pad has a reader thread
 //! that keeps its latest state until the pad goes away. By default XInput
@@ -12,9 +13,25 @@ use super::{
 
 #[cfg(windows)]
 const SONY: u16 = 0x054C;
-/// DualSense, DualSense Edge.
-#[cfg(windows)]
-const PRODUCTS: [u16; 2] = [0x0CE6, 0x0DF2];
+
+/// Which of Sony's pads: their reports are laid out differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    /// PlayStation 5: DualSense, DualSense Edge.
+    DualSense,
+    /// PlayStation 4: DualShock 4, the first model and the second.
+    DualShock4,
+}
+
+/// The pad a product id of Sony's names, `None` for anything else of theirs.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn kind(product: u16) -> Option<Kind> {
+    match product {
+        0x0CE6 | 0x0DF2 => Some(Kind::DualSense),
+        0x05C4 | 0x09CC => Some(Kind::DualShock4),
+        _ => None,
+    }
+}
 
 /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
 /// eighths, 8 and above centred.
@@ -49,16 +66,19 @@ const BUTTONS: [(usize, u8, u32); 11] = [
 ];
 
 /// The pad in one input report, `None` for a report of another kind.
-/// `bluetooth`: the pad is connected over Bluetooth, where the full report
-/// is 0x31 (one byte further in) and 0x01 is the short report the pad sends
-/// before it was asked for the full one.
-pub(super) fn parse(report: &[u8], bluetooth: bool) -> Option<PadState> {
+/// `bluetooth`: the pad is connected over Bluetooth, where a DualSense's
+/// full report is 0x31 (one byte further in) and 0x01 is the short report
+/// the pad sends before it was asked for the full one. A DualShock 4 has
+/// its buttons before its triggers, as that short report does: 0x01 over
+/// USB and at first over Bluetooth, 0x11 (two bytes further in) once asked.
+pub(super) fn parse(report: &[u8], kind: Kind, bluetooth: bool) -> Option<PadState> {
     // Offsets of the sticks (LX LY RX RY), the triggers (L2 R2) and the
     // three button bytes.
-    let (sticks, triggers, buttons) = match (report.first()?, bluetooth) {
-        (0x01, false) => (1, 5, 8),
-        (0x31, true) => (2, 6, 9),
-        (0x01, true) => (1, 8, 5),
+    let (sticks, triggers, buttons) = match (kind, report.first()?, bluetooth) {
+        (Kind::DualSense, 0x01, false) => (1, 5, 8),
+        (Kind::DualSense, 0x31, true) => (2, 6, 9),
+        (Kind::DualSense, 0x01, true) | (Kind::DualShock4, 0x01, _) => (1, 8, 5),
+        (Kind::DualShock4, 0x11, true) => (3, 10, 7),
         _ => return None,
     };
     if report.len() < sticks + 4 || report.len() < triggers + 2 || report.len() < buttons + 3 {
@@ -173,7 +193,7 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::{PRODUCTS, PadState, SONY, mac, parse};
+    use super::{Kind, PadState, SONY, kind, mac, parse};
 
     /// How often to look for newly connected pads.
     const SCAN: Duration = Duration::from_secs(2);
@@ -268,10 +288,16 @@ mod host {
     }
 
     /// Asks for the calibration report: it switches a pad on Bluetooth to
-    /// full reports (0x31), again after it reconnected; over USB it changes
-    /// nothing. `false` when the pad did not answer.
-    fn full_reports(handle: HANDLE, buffer: &mut [u8]) -> bool {
-        feature(handle, 0x05, buffer)
+    /// full reports (a DualSense's 0x31, a DualShock 4's 0x11), again after
+    /// it reconnected; over USB it changes nothing. `false` when the pad did
+    /// not answer. The report is 0x05 but for a DualShock 4 over USB (0x02).
+    fn full_reports(handle: HANDLE, kind: Kind, bluetooth: bool, buffer: &mut [u8]) -> bool {
+        let id = if kind == Kind::DualShock4 && !bluetooth {
+            0x02
+        } else {
+            0x05
+        };
+        feature(handle, id, buffer)
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -304,19 +330,24 @@ mod host {
             {
                 continue;
             }
-            let Some((handle, mut reports)) = open(&path) else {
+            let Some((handle, mut reports, kind)) = open(&path) else {
                 continue;
             };
             let bluetooth = lower.contains("{00001124-");
             // A paired pad that is switched off can still be listed over
-            // Bluetooth: it does not answer.
-            if !full_reports(handle, &mut reports.feature) {
-                tracing::debug!(path = %lower, "DualSense listed but not answering");
+            // Bluetooth: it does not answer. (A DualShock 4 on a cable is
+            // there whatever it answers: not tried on one here.)
+            if !full_reports(handle, kind, bluetooth, &mut reports.feature)
+                && (bluetooth || kind == Kind::DualSense)
+            {
+                tracing::debug!(path = %lower, ?kind, "pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
             }
-            let mac = if feature(handle, 0x09, &mut reports.feature) {
+            // A DualShock 4 has no report with its address on both
+            // transports: on a cable and on Bluetooth at once it is two pads.
+            let mac = if kind == Kind::DualSense && feature(handle, 0x09, &mut reports.feature) {
                 mac(&reports.feature)
             } else {
                 None
@@ -337,7 +368,7 @@ mod host {
                 })
             };
             let Some(id) = id else {
-                tracing::info!(path = %lower, bluetooth, "DualSense already open over the other transport");
+                tracing::info!(path = %lower, ?kind, bluetooth, "pad already open over the other transport");
                 if let Some(mac) = mac {
                     TWINS
                         .lock()
@@ -348,22 +379,22 @@ mod host {
                 unsafe { CloseHandle(handle) };
                 continue;
             };
-            tracing::info!(path = %lower, bluetooth, "DualSense connected");
+            tracing::info!(path = %lower, ?kind, bluetooth, "PlayStation pad connected");
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
-                .name("DualSense reader".into())
-                .spawn(move || read(raw as HANDLE, id, bluetooth, reports))
+                .name("PlayStation pad reader".into())
+                .spawn(move || read(raw as HANDLE, id, kind, bluetooth, reports))
             {
                 lock().retain(|pad| pad.id != id);
                 // SAFETY: just opened, and no reader has it.
                 unsafe { CloseHandle(handle) };
-                tracing::warn!(%error, "could not start a DualSense reader");
+                tracing::warn!(%error, "could not start a PlayStation pad reader");
             }
         }
     }
 
     /// Reads reports until the pad goes away, then forgets it.
-    fn read(handle: HANDLE, id: u64, bluetooth: bool, mut reports: Reports) {
+    fn read(handle: HANDLE, id: u64, kind: Kind, bluetooth: bool, mut reports: Reports) {
         let set = |state: Option<PadState>| {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.state = state;
@@ -411,7 +442,7 @@ mod host {
                 // Silent: whatever was held is not held any more, and the
                 // pad may be gone without the read failing.
                 set(None);
-                if !full_reports(handle, &mut reports.feature) {
+                if !full_reports(handle, kind, bluetooth, &mut reports.feature) {
                     // SAFETY: cancel the read and wait for it to end, so
                     // nothing writes into the input buffer once we return.
                     unsafe {
@@ -421,11 +452,11 @@ mod host {
                     break 'pad "not answering";
                 }
             }
-            if let Some(state) = parse(&reports.input[..got as usize], bluetooth) {
+            if let Some(state) = parse(&reports.input[..got as usize], kind, bluetooth) {
                 set(Some(state));
             }
         };
-        tracing::info!(why, bluetooth, "DualSense disconnected");
+        tracing::info!(why, ?kind, bluetooth, "PlayStation pad disconnected");
         lock().retain(|pad| pad.id != id);
         // SAFETY: ours, and nothing uses them any more.
         unsafe {
@@ -438,7 +469,7 @@ mod host {
 
     /// The pad at `path` opened for reading, `None` when it is something else
     /// or cannot be opened.
-    fn open(path: &[u16]) -> Option<(HANDLE, Reports)> {
+    fn open(path: &[u16]) -> Option<(HANDLE, Reports, Kind)> {
         let mut name = path.to_vec();
         name.push(0);
         // SAFETY: a terminated path; no security attributes or template.
@@ -461,11 +492,14 @@ mod host {
             ..Default::default()
         };
         // SAFETY: an open device and room for its attributes.
-        let ours = unsafe { HidD_GetAttributes(handle, &mut attributes) }
-            && attributes.VendorID == SONY
-            && PRODUCTS.contains(&attributes.ProductID);
-        if ours && let Some(reports) = Reports::for_device(handle) {
-            return Some((handle, reports));
+        let ours = (unsafe { HidD_GetAttributes(handle, &mut attributes) }
+            && attributes.VendorID == SONY)
+            .then(|| kind(attributes.ProductID))
+            .flatten();
+        if let Some(kind) = ours
+            && let Some(reports) = Reports::for_device(handle)
+        {
+            return Some((handle, reports, kind));
         }
         // SAFETY: just opened.
         unsafe { CloseHandle(handle) };
@@ -629,7 +663,7 @@ mod tests {
         report[5] = 255; // L2
         report[8] = 0x20 | 2; // cross, D-pad right
         report[9] = 0x20 | 0x01; // options, L1
-        let pad = parse(&report, false).unwrap();
+        let pad = parse(&report, Kind::DualSense, false).unwrap();
         assert_eq!(pad.buttons, A | RIGHT | MENU | LEFT_SHOULDER);
         assert_eq!(
             (pad.left_x, pad.left_y, pad.left_trigger),
@@ -645,14 +679,55 @@ mod tests {
         report[2..6].copy_from_slice(&[128, 0, 255, 128]); // left up, right right
         report[7] = 255; // R2
         report[9] = 0x80 | 8; // triangle, D-pad centred
-        let pad = parse(&report, true).unwrap();
+        let pad = parse(&report, Kind::DualSense, true).unwrap();
         assert_eq!(pad.buttons, Y);
         assert_eq!(
             (pad.left_y, pad.right_x, pad.right_trigger),
             (1.0, 1.0, 1.0)
         );
         // the same bytes over USB are not a pad report
-        assert_eq!(parse(&report, false), None);
+        assert_eq!(parse(&report, Kind::DualSense, false), None);
+    }
+
+    #[test]
+    fn a_dualshock_4_has_its_buttons_before_its_triggers() {
+        assert_eq!(kind(0x09CC), Some(Kind::DualShock4));
+        assert_eq!(kind(0x05C4), Some(Kind::DualShock4));
+        assert_eq!(kind(0x0CE6), Some(Kind::DualSense));
+        assert_eq!(kind(0x0268), None); // a PlayStation 3 pad
+        // over USB: report 0x01
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        report[1..5].copy_from_slice(&[0, 0, 255, 128]); // left stick: left, up; right: right
+        report[5] = 0x20 | 6; // cross, D-pad left
+        report[6] = 0x20 | 0x01; // options, L1
+        report[7] = 0x02; // touchpad click
+        report[9] = 255; // R2
+        let pad = parse(&report, Kind::DualShock4, false).unwrap();
+        assert_eq!(pad.buttons, A | LEFT | MENU | LEFT_SHOULDER | VIEW);
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x), (-1.0, 1.0, 1.0));
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 1.0));
+        // the same pad's short report over Bluetooth is laid out the same
+        assert_eq!(parse(&report, Kind::DualShock4, true), Some(pad));
+    }
+
+    #[test]
+    fn a_dualshock_4_full_bluetooth_report_reads_two_bytes_further_in() {
+        let mut report = [0u8; 78];
+        report[0] = 0x11;
+        report[3..7].copy_from_slice(&[128, 128, 128, 255]); // right stick down
+        report[7] = 0x10 | 8; // square, D-pad centred
+        report[8] = 0x80 | 0x10; // R3, share
+        report[10] = 255; // L2
+        let pad = parse(&report, Kind::DualShock4, true).unwrap();
+        assert_eq!(pad.buttons, X | RIGHT_STICK | VIEW);
+        assert_eq!(
+            (pad.right_y, pad.left_trigger, pad.right_trigger),
+            (-1.0, 1.0, 0.0)
+        );
+        // not a DualSense's report, nor a DualShock 4's on a cable
+        assert_eq!(parse(&report, Kind::DualSense, true), None);
+        assert_eq!(parse(&report, Kind::DualShock4, false), None);
     }
 
     #[test]
@@ -663,7 +738,7 @@ mod tests {
         report[5] = 0x40 | 4; // circle, D-pad down
         report[7] = 0x02; // touchpad click
         report[8] = 128; // L2 halfway
-        let pad = parse(&report, true).unwrap();
+        let pad = parse(&report, Kind::DualSense, true).unwrap();
         assert_eq!(pad.buttons, B | DOWN | VIEW);
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
     }
