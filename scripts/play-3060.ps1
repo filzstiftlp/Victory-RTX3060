@@ -17,8 +17,9 @@
 #                           holds at half its clock, from being what a frame waits for
 #   -FrameGen               two frames shown for each one rendered, by AMD's FSR 3 (DLSS frame generation wants an
 #                           RTX 40): 12 to 14 rendered, 25 to 27 shown. -NoFrameGen: without
-#   VICTORY_LEVELS_ON_DEMAND  1: the title's textures take the card's memory level by level, so that they fit
-#                           in 6 GB (see where it is set)
+#   the card's 6 GB         shared out for this card and profile: no texture level of more than a megabyte, and
+#                           the room kept for render targets and the texture queue's line as this profile needs
+#                           them (see where they are set)
 #   VICTORY_AMBIENT_FLOOR   0.5: what faces away from the light (a face against a window) takes half of the
 #                           light around instead of a fifth (crates\victory-gpu\src\ambient.rs)
 #   VICTORY_LOG=warn        the layer's lines of numbers every second are left out while playing; with -Sample,
@@ -124,20 +125,39 @@ else { $passed.Dlss = $Dlss }
 # (An empty value takes a switch of play-foxhound.ps1's out.)
 if (-not $CardAwake -and -not $More.ContainsKey('VICTORY_CARD_AWAKE')) { $More.VICTORY_CARD_AWAKE = '' }
 if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE_WORKERS = "$PipelineWorkers" }
+# Three settings the layer's own play mode has had since foxhound 0.2.0-pre.4 (apps\victory\src\play.rs) and
+# play-foxhound.ps1 has not: a frame's passes over textures within 8 ms together, the helpers woken at each
+# submission's start, and the layer's threads a frame waits for above normal priority (its author's measure of
+# the last on six cores with every one busy, as they are here: 8.6 to 9.6 frames a second).
+foreach ($set in @{ VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1' }.GetEnumerator()) {
+    if (-not $More.ContainsKey($set.Key)) { $More[$set.Key] = $set.Value }
+}
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
-# The estimate of the indirect light: twice one bounce of the title's own light, with the estimate's light not
-# counted again as it comes back (VICTORY_AMBIENT_ONCE), in place of play-foxhound.ps1's 0.8 with it counted.
-# At 0.8, and at 1, a figure against a window stayed a black shape: where the title's own light is the larger
-# the estimate changes nothing. At 2.5 with one bounce the figure was a third brighter (68 of 255 against 52)
-# and nothing burnt out, in the opening room; 2 is that with room to spare for pale rooms, not looked at yet.
-if (-not $More.ContainsKey('VICTORY_AMBIENT')) { $More.VICTORY_AMBIENT = '2' }
-if (-not $More.ContainsKey('VICTORY_AMBIENT_ONCE')) { $More.VICTORY_AMBIENT_ONCE = '1' }
-# A 6 GB card is full from the first room (5.1 of 5.2 GB, 11,000 textures waiting), and what waits is drawn
-# with whatever its slot held: the yard seen through a window was a tiled pattern. With the host copies of
-# the title's textures taking the card's memory level by level (play-foxhound.ps1 has that off, for 12 GB)
-# the window shows the yard, at the same frame rate with the card at two thirds. While the card was held at
-# half its clock for the heat (no cooling pad, 2026-11-27 afternoon) it took 80 to 95 ms a frame with this.
-if (-not $More.ContainsKey('VICTORY_LEVELS_ON_DEMAND')) { $More.VICTORY_LEVELS_ON_DEMAND = '1' }
+# (The estimate of the indirect light is play-foxhound.ps1's, 0.8. This launcher had 2 with one bounce
+# (VICTORY_AMBIENT_ONCE) from 2026-11-27 on the word of two pictures of two runs, 68 of 255 against 52 on a
+# figure against a window: the title's hour had moved on between them. Changed in one scene of one run, seconds
+# apart (VICTORY_AMBIENT_FILE), 0.8, 2.5 and 2.5 with one bounce gave the same figure, 60 to 64.)
+#
+# The card's 6 GB. Its budget is 5,226 MB, and in this profile render targets take 1.2 to 1.45 GB of it, card
+# copies of title buffers 1 GB and the layer's other needs about as much: what is left for the title's
+# textures is under 2 GB, and a texture that finds no room is drawn black (walls, clothes, people).
+# - VICTORY_LEVELS_MAX_KB: no level of more than a megabyte in a host copy. A texture's first level is three
+#   quarters of its bytes; at a megabyte a block-compressed texture shows from 1024x1024, on a scene rendered
+#   at 960x540.
+# - VICTORY_CARD_ROOM_FOR_TARGETS_MB: the layer keeps 3,072 MB of the card for render targets not made yet and
+#   lets go of what is left of that once they hold half of it. Here they never do (1,320 MB at the most), and
+#   1,750 MB stayed kept for targets that never came, in every session (every line of "the texture queue's
+#   room" of 2026-11-27 says "no room"). 1,536 is what this profile's targets take, with a little over.
+# - VICTORY_TEXTURE_ROOM_PERCENT: the queue's line, 80 % of the budget with frame generation in
+#   play-foxhound.ps1 (for DLSS frame generation's own needs on its cards); 94 here. The budget is 900 MB under
+#   what the card has, and nothing else is on this card (the desktop is the Iris Xe's).
+# VICTORY_LEVELS_ON_DEMAND=1 was here from 2026-11-27 23:09 to the next morning and is not any more: with the
+# layer's texture blocks on (the default) no texture was ever made level by level (resource.rs
+# host_texture_as, mended since), and the switch turns the copies of the levels viewed alone off: every copy
+# took all its levels, eight times the bytes, and whole places were drawn without their textures.
+if (-not $More.ContainsKey('VICTORY_LEVELS_MAX_KB')) { $More.VICTORY_LEVELS_MAX_KB = '1024' }
+if (-not $More.ContainsKey('VICTORY_CARD_ROOM_FOR_TARGETS_MB')) { $More.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536' }
+if (-not $More.ContainsKey('VICTORY_TEXTURE_ROOM_PERCENT')) { $More.VICTORY_TEXTURE_ROOM_PERCENT = '94' }
 if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }
 if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
 $passed.More = $More

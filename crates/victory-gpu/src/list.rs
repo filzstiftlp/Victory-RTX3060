@@ -1029,6 +1029,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // (With `VICTORY_LEVELS_MAX_KB`: both sides with every level.)
+        crate::resource::whole_for_copies(dst);
+        crate::resource::whole_for_copies(src);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1127,6 +1130,12 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // (With `VICTORY_LEVELS_MAX_KB`: a texture copied by the title's level
+        // numbers has every level its views show.)
+        crate::resource::whole_for_copies(dst.resource);
+        if src.kind != FOOTPRINT {
+            crate::resource::whole_for_copies(src.resource);
+        }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the

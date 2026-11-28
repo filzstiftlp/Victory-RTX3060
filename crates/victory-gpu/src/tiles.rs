@@ -126,6 +126,53 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// The most tiles a level may have for an upload to give it the card's
+/// memory (`VICTORY_LEVELS_MAX_KB=<KiB of one level>`; unset or 0: any).
+///
+/// For cards of little memory. On an RTX 3060 Laptop (6 GB, a budget of
+/// 5,226 MB) in the Series S profile, render targets (1.3 GB), card copies
+/// of title buffers (1.0 GB) and the layer's other needs leave under 2 GB for
+/// the textures the title fills: the card stood over its line from the first
+/// minute of a session and stayed there, 18,000 to 31,000 slots waited (the
+/// oldest for nine minutes), and a place entered later was drawn without its
+/// textures: black walls and black people under the air's light (2026-11-27,
+/// 23:48 session). A texture's first level is three quarters of its bytes;
+/// at 1,024 a block-compressed texture of a byte a texel shows from
+/// 1024x1024, a quarter of the bytes of 2048x2048 and a sixteenth of
+/// 4096x4096, on a picture rendered at 960x540 or 1280x720.
+///
+/// A level over this is never given tiles by an upload ([`Tiled::uploaded`]),
+/// as if the title did not hold it: views show from the first level under
+/// it. The card's own writes are given theirs as before, and the last level
+/// of a texture always.
+pub(crate) fn most_tiles() -> Option<u32> {
+    static MOST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| parse_most(std::env::var("VICTORY_LEVELS_MAX_KB").ok().as_deref()))
+}
+
+fn parse_most(value: Option<&str>) -> Option<u32> {
+    let kb = value?.trim().parse::<u64>().ok().filter(|kb| *kb > 0)?;
+    Some((kb.saturating_mul(1024) / TILE).clamp(1, u64::from(HEAP_TILES)) as u32)
+}
+
+/// Of levels of `standard` tiles each (level 0 first) in a texture of
+/// `levels` levels: those of more than `most` tiles, a bit a level; never
+/// the last level of all, so that something of the texture can be shown.
+fn held_back(standard: &[u32], levels: u32, most: Option<u32>) -> u32 {
+    let Some(most) = most else {
+        return 0;
+    };
+    standard
+        .iter()
+        .enumerate()
+        .filter(|&(level, &tiles)| level < 32 && tiles > most && (level as u32) + 1 < levels)
+        .fold(0, |bits, (level, _)| bits | 1 << level)
+}
+
+/// Levels the title holds that [`most_tiles`] keeps from the card's memory
+/// now, and their bytes.
+pub(crate) static KEPT_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {
@@ -271,6 +318,11 @@ pub(crate) struct Tiled {
     /// The levels a recorded list of the card's own writes has already
     /// written with zeros first ([`Tiled::claim`]).
     claimed: AtomicU32,
+    /// The levels an upload never gives tiles ([`most_tiles`]).
+    back: u32,
+    /// Of those, the ones the title held at an upload: counted in
+    /// [`KEPT_BACK`] while the texture lives.
+    kept: AtomicU32,
 }
 
 impl Tiled {
@@ -329,6 +381,8 @@ impl Tiled {
                 packed: false,
                 runs: Vec::new(),
             }),
+            back: held_back(&standard, levels, most_tiles()),
+            kept: AtomicU32::new(0),
             standard,
             packed: packed_tiles,
             levels,
@@ -376,11 +430,36 @@ impl Tiled {
         self.held.store(held, Ordering::Relaxed);
         let card = self.card.load(Ordering::Relaxed);
         let named = held | card;
+        // The levels over [`most_tiles`] are given by no upload, and are not
+        // waited for: nothing records an upload again for them.
+        let back = self.back & !card;
+        self.count_kept(held & back);
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
-        let missing = self.without_locked(&given, named) != 0;
+        let may = if room { named } else { card } & !back;
+        let changed = self.give_locked(&mut given, queue, device, texture, named, may);
+        let missing = self.without_locked(&given, named & !back) != 0;
         (changed, missing)
+    }
+
+    /// Counts in [`KEPT_BACK`] the levels of `levels` not counted yet.
+    fn count_kept(&self, levels: u32) {
+        let fresh = levels & !self.kept.fetch_or(levels, Ordering::Relaxed);
+        if fresh != 0 {
+            KEPT_BACK[0].fetch_add(u64::from(fresh.count_ones()), Ordering::Relaxed);
+            KEPT_BACK[1].fetch_add(self.bytes_of(fresh), Ordering::Relaxed);
+        }
+    }
+
+    /// The bytes of the tiles of the levels `levels` that have tiles of
+    /// their own.
+    fn bytes_of(&self, levels: u32) -> u64 {
+        self.standard
+            .iter()
+            .enumerate()
+            .filter(|&(level, _)| level < 32 && levels & (1 << level) != 0)
+            .map(|(_, &tiles)| u64::from(tiles) * TILE)
+            .sum()
     }
 
     /// At the submission of a list in which the card itself writes the
@@ -643,6 +722,11 @@ impl Drop for Tiled {
         STATS[0].fetch_sub(1, Ordering::Relaxed);
         STATS[1].fetch_sub(self.full, Ordering::Relaxed);
         STATS[2].fetch_sub(bytes, Ordering::Relaxed);
+        let kept = *self.kept.get_mut();
+        if kept != 0 {
+            KEPT_BACK[0].fetch_sub(u64::from(kept.count_ones()), Ordering::Relaxed);
+            KEPT_BACK[1].fetch_sub(self.bytes_of(kept), Ordering::Relaxed);
+        }
     }
 }
 
@@ -1472,6 +1556,26 @@ void look() {
         );
     }
 
+    /// `VICTORY_LEVELS_MAX_KB`: the levels of more tiles than it allows get
+    /// none from an upload; the last level of a texture always may.
+    #[test]
+    fn levels_over_the_cap_are_held_back() {
+        // 2048x2048 of a byte a texel: 64, 16, 4 and 1 tiles, then the
+        // levels the card packs together.
+        let standard = [64, 16, 4, 1];
+        assert_eq!(held_back(&standard, 12, None), 0);
+        assert_eq!(held_back(&standard, 12, Some(16)), 0b0001);
+        assert_eq!(held_back(&standard, 12, Some(4)), 0b0011);
+        assert_eq!(held_back(&standard, 12, Some(HEAP_TILES)), 0);
+        assert_eq!(held_back(&[64, 16], 2, Some(1)), 0b01);
+        assert_eq!(parse_most(None), None);
+        assert_eq!(parse_most(Some("0")), None);
+        assert_eq!(parse_most(Some("x")), None);
+        assert_eq!(parse_most(Some("1024")), Some(16));
+        assert_eq!(parse_most(Some("1")), Some(1));
+        assert_eq!(parse_most(Some("99999999")), Some(HEAP_TILES));
+    }
+
     #[test]
     fn floor_saturates_instead_of_wrapping() {
         assert_eq!(parse_floor(None), 1 << 20);
@@ -1570,6 +1674,8 @@ void look() {
             held: AtomicU32::new(0),
             card: AtomicU32::new(0),
             claimed: AtomicU32::new(0),
+            back: 0,
+            kept: AtomicU32::new(0),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
         let changed = tiled.card_wrote_on(host.queue(), &host.device, &tex, 1 << 0);

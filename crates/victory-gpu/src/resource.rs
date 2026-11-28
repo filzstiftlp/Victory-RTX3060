@@ -1307,6 +1307,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// The card copies into it or from it by the title's level numbers
+    /// ([`whole_for_copies`]): [`level_cap`] leaves none of its levels out.
+    uncapped: std::sync::atomic::AtomicBool,
     /// When [`slot_evict`] last let its host copy go with its slots
     /// (`crate::host::moment`; 0: not since it came back), and when a copy
     /// made after that came back: not taken so again for [`PROTECT_MS`].
@@ -1351,13 +1354,62 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
+/// The most bytes a level may take for a host copy of the levels viewed
+/// alone ([`held_only`]) to hold it: `VICTORY_LEVELS_MAX_KB=<KiB>`, the
+/// switch `crate::tiles::most_tiles` reads for the copies made level by
+/// level (unset or 0: any).
+///
+/// For cards of little memory. A title texture's host copy begins at the
+/// first level its views show; with this, never before the first level of
+/// at most that many bytes ([`base_level`]). A view that starts at a larger
+/// level shows from the copy's first (`descriptor/host.rs` `from_base`), as
+/// it does while the title has not streamed the larger ones in, and nothing
+/// asks for a copy with more levels ([`want_level`]). On an RTX 3060 Laptop
+/// (6 GB) the card's line is reached with 2.5 to 2.7 GB of such copies in
+/// the city (session of 2026-11-27 21:08: 15,000 slots waiting, the oldest
+/// for 5,000 frames); a texture's first level is three quarters of its
+/// bytes, and the picture is rendered at 960x540 or 1280x720.
+#[cfg(windows)]
+pub(crate) fn level_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_level_cap(std::env::var("VICTORY_LEVELS_MAX_KB").ok().as_deref()))
+}
+
+#[cfg(any(windows, test))]
+fn parse_level_cap(value: Option<&str>) -> Option<u64> {
+    let kb = value?.trim().parse::<u64>().ok().filter(|kb| *kb > 0)?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// The first level of `layout` that takes at most `cap` bytes (the levels of
+/// the tail share one block and do); its last level if none does.
+#[cfg(any(windows, test))]
+fn capped_first(layout: &victory_formats::texture::Layout, cap: u64) -> u32 {
+    let last = layout.mips.len().saturating_sub(1);
+    let fits = |m: &victory_formats::texture::Mip| {
+        m.tail.is_some() || u64::from(m.pitch) * u64::from(m.rows) * u64::from(layout.desc.element_bytes) <= cap
+    };
+    layout.mips.iter().position(fits).unwrap_or(last).min(last) as u32
+}
+
+/// Since the start: host copies that [`level_cap`] made begin at a smaller
+/// level than their views asked for, and the bytes of the card that saved.
+#[cfg(windows)]
+pub(crate) static CAPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
 #[cfg(windows)]
 fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+    base_level_for(desc, first, level_cap())
+}
+
+/// [`base_level`] with the most bytes a level may take ([`level_cap`]).
+#[cfg(windows)]
+fn base_level_for(desc: &ResourceDesc, first: u32, cap: Option<u64>) -> u32 {
     const TEXTURE_2D: u32 = 3;
-    if first == 0
+    if (first == 0 && cap.is_none())
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
         || desc.depth_or_array_size != 1
@@ -1371,6 +1423,11 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     };
     let layout = &t.planes[0].layout;
     if layout.desc.swizzle.xor() {
+        return 0;
+    }
+    // (`VICTORY_LEVELS_MAX_KB`: no level over it, whatever the views show.)
+    let first = cap.map_or(first, |cap| first.max(capped_first(layout, cap)));
+    if first == 0 {
         return 0;
     }
     let block = u64::from(layout.desc.block.max(1));
@@ -1387,7 +1444,8 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    let cap = level_cap();
+    if (first == 0 && cap.is_none()) || !held_only() {
         return placed_bytes(desc);
     }
     type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
@@ -1403,6 +1461,12 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
+            // (The levels the cap leaves out of every copy are not read:
+            // a copy is whole without them.)
+            let first = match cap {
+                Some(cap) if base_level_for(&d, first, Some(cap)) > 0 => first.max(capped_first(layout, cap)),
+                _ => first,
+            };
             Some(layout.bytes_from(read_from(layout, first)).min(whole))
         })
     })
@@ -1439,7 +1503,8 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    let cap = if r.host.uncapped.load(Relaxed) { None } else { level_cap() };
+    if host.base == 0 || host.base <= base_level_for(&r.desc, first, cap) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1451,6 +1516,37 @@ pub(crate) fn want_level(this: This, first: u32) {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
+
+/// Before the card copies into title texture `this` or from it by the
+/// title's level numbers (a copy of a region or of the whole, a read back):
+/// its host copy has every level the title's views show, whatever
+/// [`level_cap`] says, from here on. A copy that the cap made begin at a
+/// smaller level is replaced by one that does not ([`want_level`]).
+///
+/// The title copies what it bakes for a character (decals, clothes) into an
+/// atlas it placed in memory, a 2048x2048 block-compressed texture, level by
+/// level and at places of level 0: a host copy that began at 1024x1024 would
+/// take them at the wrong level and place. Nothing without the cap.
+#[cfg(windows)]
+pub(crate) fn whole_for_copies(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || level_cap().is_none() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.host.uncapped.swap(true, Relaxed) {
+        return;
+    }
+    UNCAPPED.fetch_add(1, Relaxed);
+    // The level its views start at, or all of it if none is known.
+    let first = r.host.wanted.load(Relaxed).min(crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX));
+    want_level(this, if first == u32::MAX { 0 } else { first });
+}
+
+/// Title textures [`whole_for_copies`] took out of [`level_cap`], since the
+/// start.
+#[cfg(windows)]
+pub(crate) static UNCAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
@@ -1716,8 +1812,23 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
+            // (Not for one the card copies by the title's level numbers:
+            // `whole_for_copies`.)
+            let cap = if r.host.uncapped.load(Relaxed) { None } else { level_cap() };
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_level_for(&r.desc, first, cap);
+            } else if cap.is_some() {
+                // No view of it is known yet: whole, but for the levels the
+                // cap leaves out of every copy.
+                base = base_level_for(&r.desc, 0, cap);
+            }
+            if cap.is_some() && base > 0 {
+                let asked = base_level_for(&r.desc, if first == u32::MAX { 0 } else { first }, None);
+                if asked < base {
+                    let bytes = |from: u32| footprint(&r.desc.from_level(from)).map_or(0, |f| f.size);
+                    CAPPED[0].fetch_add(1, Relaxed);
+                    CAPPED[1].fetch_add(bytes(asked).saturating_sub(bytes(base)), Relaxed);
+                }
             }
         }
         let texture = match texture {
@@ -2981,7 +3092,18 @@ fn host_texture_as(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    // Not one asked for without memory of its own: a piece of a block is a
+    // placed texture, which the card does not cut into tiles
+    // (`crate::tiles::Tiled::make` then says no), and the caller dropped it
+    // and made the old kind, whole. With the blocks on (the default) no
+    // texture was ever made level by level, of 32 MiB or less: every session
+    // with `VICTORY_LEVELS_ON_DEMAND=1` logged no line of `crate::tiles::status`,
+    // and since that switch also turns off the copies of the levels viewed
+    // alone ([`held_only`]), every host copy took all its levels' bytes, eight
+    // times what those take (2026-11-27: 1,128 MB on the card for 9,115 MB
+    // whole without the switch).
+    if !reserved
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -3201,6 +3323,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            uncapped: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
         },
@@ -3942,6 +4065,37 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    /// `VICTORY_LEVELS_MAX_KB`: a host copy never begins before the first
+    /// level of at most that many bytes, whatever its views show.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_copy_leaves_out_the_levels_over_the_cap() {
+        const BC1: u32 = 71;
+        const BC7: u32 = 98;
+        let mb = Some(1 << 20);
+        // 2048x2048 of a byte a texel: 4 MiB, 1 MiB, ...
+        let t = texture(2048, 2048, BC7, 12);
+        assert_eq!(base_level_for(&t, 0, None), 0);
+        assert_eq!(base_level_for(&t, 0, mb), 1);
+        assert_eq!(base_level_for(&t, 3, mb), base_level_for(&t, 3, None));
+        assert_eq!(base_level_for(&t, 0, Some(1 << 18)), 2);
+        // 4096x4096: from 1024x1024.
+        assert_eq!(base_level_for(&texture(4096, 4096, BC7, 13), 0, mb), 2);
+        // Half a byte a texel: 2048x2048 is 2 MiB, 1024x1024 half of one.
+        assert_eq!(base_level_for(&texture(2048, 2048, BC1, 12), 0, mb), 1);
+        assert_eq!(base_level_for(&texture(1024, 1024, BC1, 11), 0, mb), 0);
+        // Nothing over the cap: as without it.
+        assert_eq!(base_level_for(&texture(1024, 1024, BC7, 11), 0, mb), 0);
+        let small = texture(512, 512, BC7, 10);
+        assert_eq!(base_level_for(&small, 2, mb), base_level_for(&small, 2, None));
+        // One level: all of it.
+        assert_eq!(base_level_for(&texture(4096, 4096, BC7, 1), 0, mb), 0);
+        assert_eq!(parse_level_cap(Some("1024")), Some(1 << 20));
+        assert_eq!(parse_level_cap(Some("0")), None);
+        assert_eq!(parse_level_cap(Some("x")), None);
+        assert_eq!(parse_level_cap(None), None);
     }
 
     fn heap(size: u64) -> This {

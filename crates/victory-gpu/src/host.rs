@@ -9952,6 +9952,20 @@ impl Meter {
                         / crate::resource::SWEPT_US[0].load(Ordering::Relaxed).max(1) as f64,
                     crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                 );
+                if let Some(cap) = crate::resource::level_cap() {
+                    let [alive, now] = [0, 1].map(|i| crate::resource::KINDS[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "no level of more than {} KiB in a host copy (VICTORY_LEVELS_MAX_KB), since the start: {} copies begin at a \
+                         smaller level than their views asked for, {} MB of the card not taken for the larger ones; {} textures \
+                         the card copies by the title's level numbers kept whole; now {alive} host copies of textures the title \
+                         fills, {} MB",
+                        cap >> 10,
+                        crate::resource::CAPPED[0].load(Ordering::Relaxed),
+                        crate::resource::CAPPED[1].load(Ordering::Relaxed) >> 20,
+                        crate::resource::UNCAPPED.load(Ordering::Relaxed),
+                        now >> 20
+                    );
+                }
             }
             {
                 let mode = crate::watch::page_writes();
