@@ -14,7 +14,10 @@
 #                           960x540 (what this starts with), ultraperformance 640x360; off is the title's own
 #                           upscaling. The frame is the CPU's in every mode here (12 to 14 a second in the
 #                           opening rooms with any of them); the smaller scene keeps the card, which the heat
-#                           holds at half its clock, from being what a frame waits for
+#                           holds at half its clock, from being what a frame waits for. What the F1 menu saved
+#                           (DLSS, SERIES S PICTURE) stands over the mode this starts with; a -Dlss given here
+#                           stands over the menu (Play-3060-Rapido.cmd: 640x360 whatever the menu says)
+#   -PreloadOnly            every shader and pipeline made ahead with these switches, and no game after it
 #   -FrameGen               two frames shown for each one rendered, by AMD's FSR 3 (DLSS frame generation wants an
 #                           RTX 40): 12 to 14 rendered, 25 to 27 shown. -NoFrameGen: without
 #   the card's 6 GB         shared out for this card and profile: no texture level of more than a megabyte, and
@@ -63,9 +66,16 @@ param(
     # (play-foxhound.ps1's -FgType auto), which needs AMD's two files (Get-AMD-FSR.cmd, about 30 MB from AMD's
     # GitHub); without them the title runs as it does with this switch.
     [switch]$NoFrameGen,
+    # Every shader translated and every pipeline made ahead with this launcher's switches (`victory preload`,
+    # what the F1 menu's PRELOAD SHADERS does), and the game not started after it: for after a build whose
+    # translator changed, while nobody plays. An hour and more; it can be closed and goes on another day.
+    [switch]$PreloadOnly,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+# -Dlss given by whoever starts this (Play-3060-Rapido.cmd) stands over what the F1 menu saved, and an F1
+# restart keeps it; not given, the menu's choice stands (DLSS, or SERIES S PICTURE, down to 640x360).
+$dlssAsked = $PSBoundParameters.ContainsKey('Dlss')
 
 # The layer being built (a script that waited for the title to end and builds it and translates the shaders
 # again leaves its process id in this file while it does): the title starts when that is done.
@@ -85,6 +95,10 @@ if (Test-Path $building) {
 # works with, which noted the pipelines they were making as bad ones (2026-11-28 10:25).
 $preloading = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -match '\spreload(\s|$)' })
+if ($PreloadOnly -and $preloading) { Write-Host 'A preload is under way already.'; return }
+if ($PreloadOnly -and @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '\srun\s' })) {
+    Write-Host 'El juego esta abierto: la precarga no se hace a su lado. / The title is running: no preload beside it.'; return
+}
 if ($preloading -and $env:VICTORY_PRELOAD -ne '1') {
     $done = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'victory\logs\victory-nvidia-*.log') -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending | Select-Object -First 3 |
@@ -150,9 +164,10 @@ $passed = @{ Exe = $Exe; Build = $Build; Fps = $Fps }
 if ($NoFrameGen) { $passed.NoFrameGenReady = $true } else { $passed.FrameGen = $true }
 if (-not $SeriesX) { $passed.SeriesS = $true }
 $More = $More.Clone()
-# play-foxhound.ps1 knows the modes down to performance; the layer itself knows ultraperformance too.
-if ($Dlss -eq 'ultraperformance') { $passed.Dlss = 'performance'; $More.VICTORY_DLSS_MODE = 'ultraperformance' }
-else { $passed.Dlss = $Dlss }
+$passed.Dlss = $Dlss
+# (Over the menu's saved mode: only -More goes over it.)
+if ($dlssAsked -and $Dlss -ne 'off' -and -not $More.ContainsKey('VICTORY_DLSS_MODE')) { $More.VICTORY_DLSS_MODE = $Dlss }
+if ($PreloadOnly) { $passed.PreloadOnly = $true }
 # (An empty value takes a switch of play-foxhound.ps1's out.)
 if (-not $CardAwake -and -not $More.ContainsKey('VICTORY_CARD_AWAKE')) { $More.VICTORY_CARD_AWAKE = '' }
 if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE_WORKERS = "$PipelineWorkers" }
@@ -215,6 +230,7 @@ if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
 # the Series X profile started, which a 6 GB card cannot hold (a PRELOAD SHADERS of 2026-11-28 was about to).
 if (-not $More.ContainsKey('VICTORY_MENU_PLAY')) {
     $again = "-Build $Build"
+    if ($dlssAsked) { $again += " -Dlss $Dlss" }
     if ($NoWarm) { $again += ' -NoWarm' }
     if ($Sample) { $again += " -Sample '$($Sample -replace "'", "''")'" }
     $More.VICTORY_MENU_PLAY = $PSCommandPath
@@ -280,7 +296,7 @@ finally { if ($job) { Stop-Job $job; Remove-Job $job -Force } }
 # After the title: the pipelines it created and that are not made yet are made ahead, so that the next session
 # finds them (scripts\warm-all.ps1; the ones a session adds take minutes, all of them hours the first time).
 # It goes on where it was, this window can be closed at any time, and the next start of the title stops it.
-if (-not $NoWarm) {
+if (-not $NoWarm -and -not $PreloadOnly) {
     Write-Host ''
     Write-Host 'The title has ended. Making ahead the pipelines that are not made yet; close this window to stop it.'
     & (Join-Path $PSScriptRoot 'warm-all.ps1')
