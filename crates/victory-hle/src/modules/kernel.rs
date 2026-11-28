@@ -438,6 +438,108 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// `GROUP_AFFINITY`: processors of one group, a bit each.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+/// Where the title's threads run, if the start says so.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum TitleCpus {
+    /// On the processors the title asks for.
+    AsAsked,
+    /// On any: what the title asks for is not passed on.
+    All,
+    /// On these (first, how many): the title's processor `n` is the `n`th of them.
+    From(u32, u32),
+    /// The title's processor `n` is processor `2n`: where two processors
+    /// next to each other are one core's two threads, a core to each.
+    Even,
+}
+
+/// `VICTORY_TITLE_CPUS=<first>-<last>` or `all`; anything else: as asked.
+fn parse_title_cpus(set: &str) -> TitleCpus {
+    let set = set.trim();
+    if set == "all" {
+        return TitleCpus::All;
+    }
+    if set == "even" {
+        return TitleCpus::Even;
+    }
+    let range = set.split_once('-').and_then(|(a, b)| Some((a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?)));
+    match range {
+        Some((first, last)) if first <= last && last < usize::BITS => TitleCpus::From(first, last - first + 1),
+        _ => TitleCpus::AsAsked,
+    }
+}
+
+/// The processors `asked` for, moved to the `n` processors from `first`.
+fn moved(asked: usize, first: u32, n: u32) -> usize {
+    (0..usize::BITS).filter(|bit| asked >> bit & 1 != 0).fold(0, |mask, bit| mask | 1 << (first + bit % n))
+}
+
+/// The processors `asked` for, each moved to twice its number (those past
+/// half the word are left out; none left: as asked).
+fn spread(asked: usize) -> usize {
+    let mask = (0..usize::BITS / 2).filter(|bit| asked >> bit & 1 != 0).fold(0, |mask, bit| mask | 1 << (2 * bit));
+    if mask == 0 { asked } else { mask }
+}
+
+/// The title keeps each of its threads to processors it names by number,
+/// those of the console: 0 to 15. On a PC of more processors, or of two
+/// kinds, those are whichever the system numbers so (on a Ryzen 9 9950X3D the
+/// die with the large cache). `VICTORY_TITLE_CPUS=<first>-<last>` moves what
+/// it asks for to those processors, `VICTORY_TITLE_CPUS=all` leaves its
+/// threads where the system puts them, `VICTORY_TITLE_CPUS=even` gives each of
+/// the title's sixteen processors a core of its own (processor `2n` for its
+/// `n`); unset: as the title asks.
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32 {
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "SetThreadGroupAffinity"]
+        fn host(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32;
+    }
+    static CPUS: std::sync::OnceLock<TitleCpus> = std::sync::OnceLock::new();
+    let cpus = *CPUS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TITLE_CPUS").unwrap_or_default();
+        let cpus = parse_title_cpus(&asked);
+        if cpus != TitleCpus::AsAsked {
+            tracing::info!(asked, ?cpus, "the title's threads do not run on the processors it asks for (VICTORY_TITLE_CPUS)");
+        }
+        cpus
+    });
+    if affinity.is_null() {
+        return 0;
+    }
+    // SAFETY: the title's record, read once.
+    let mut wanted = unsafe { *affinity };
+    match cpus {
+        TitleCpus::AsAsked => {}
+        TitleCpus::All => {
+            if !previous.is_null() {
+                // SAFETY: the title's room for the answer.
+                unsafe { *previous = wanted };
+            }
+            return 1;
+        }
+        TitleCpus::From(first, n) => wanted.mask = moved(wanted.mask, first, n),
+        TitleCpus::Even => wanted.mask = spread(wanted.mask),
+    }
+    #[cfg(windows)]
+    // SAFETY: the title's thread handle, a record of ours, the title's room for the answer.
+    return unsafe { host(thread, &wanted, previous) };
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, wanted);
+        0
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -473,6 +575,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -686,6 +789,26 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's processors by number, moved to those the start names.
+    #[test]
+    fn the_titles_processors_are_moved_to_those_named() {
+        assert_eq!(parse_title_cpus(""), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("auto"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("9-3"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus("0-64"), TitleCpus::AsAsked);
+        assert_eq!(parse_title_cpus(" all "), TitleCpus::All);
+        assert_eq!(parse_title_cpus("16-31"), TitleCpus::From(16, 16));
+        // One processor, all sixteen, and more than there is room for.
+        assert_eq!(moved(1 << 3, 16, 16), 1 << 19);
+        assert_eq!(moved(0xffff, 16, 16), 0xffff_0000);
+        assert_eq!(moved(0xffff, 8, 8), 0xff00);
+        assert_eq!(moved(0, 16, 16), 0);
+        assert_eq!(parse_title_cpus("even"), TitleCpus::Even);
+        assert_eq!(spread(0b1011), 0b100_0101);
+        assert_eq!(spread(0xffff), 0x5555_5555);
+        assert_eq!(spread(1 << 40), 1 << 40);
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
