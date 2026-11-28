@@ -178,6 +178,22 @@ if (-not $More.ContainsKey('VICTORY_PIPELINE_WORKERS')) { $More.VICTORY_PIPELINE
 foreach ($set in @{ VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1' }.GetEnumerator()) {
     if (-not $More.ContainsKey($set.Key)) { $More[$set.Key] = $set.Value }
 }
+# Two switches `victory play` has in its settings (apps\victory\src\play.rs) and play-foxhound.ps1 has not. Both
+# are part of the translations' key: changing either means every shader translated again (-PreloadOnly).
+# - VICTORY_BVH_MISS=1: rays miss every node while the title's structure builder is off (it cannot run on
+#   NVIDIA's cards). Without it the traces walk whatever lies in the unbuilt structures' memory and turn it into
+#   light: purple and magenta plants, and the card's time spent on the walks.
+# - VICTORY_NAN_SCRUB=1: NaN and infinity in written colours become 0. One such texel is spread into a black
+#   block by the blurs and by the temporal upscaler (DLSS here), frame after frame.
+foreach ($set in @{ VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1' }.GetEnumerator()) {
+    if (-not $More.ContainsKey($set.Key)) { $More[$set.Key] = $set.Value }
+}
+# A store of the title's that faults on a guarded page is done beside the guard, in place of the block opened
+# under the write tracker's lock (crates\victory-gpu\src\titlewrite.rs; the tree has it off unless asked for).
+# KyleS98/VIctory-Neo has it on and measured it by turns in one run, 32.60 to 31.17 ms a frame in the prologue's
+# cell (RTX 3090 Ti, Ryzen 9 9950X3D); the title's threads are a third of a frame here too. Not measured on this
+# PC yet: -More @{VICTORY_STORE_BESIDE=''} is the tree's way.
+if (-not $More.ContainsKey('VICTORY_STORE_BESIDE')) { $More.VICTORY_STORE_BESIDE = '1' }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
 # A least light under the estimate of the indirect light (crates\victory-gpu\src\ambient.rs): the estimate is
 # made of what the picture's own surfaces send out, and a room or a street that only lamps light sends out
