@@ -512,7 +512,54 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// Emits a program whose earlier stages already ran.
+/// What [`emit`] says of a console wave64 program no form of which runs on 32-lane waves.
+const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
+
+thread_local! {
+    /// While [`emit`] translates a program once more without [`loops_wave`]'s form.
+    static LOOPS_WAVE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`emit_once`]; a console wave64 compute program that no form translates for a host of
+/// 32-lane waves is translated once more without the loops taken by each host wave together
+/// ([`loops_wave`]), and that translation is the one given if there is one.
+///
+/// Why: [`emit_program`] takes that form of a program whenever it needs no wider waves than
+/// the plain one, also where both still need 64 lanes, and the blocks the plain lowering
+/// named for [`widen`] are forgotten with it. The underwater light of the water's volume
+/// (`water_shading:CS_TransmissionVolumetricsSubmerged_bbfb2953`, the game, build 1.0.2.1, container
+/// 926c46bab3b86bd6, one of the programs widened by digest below) translated with 29 branches
+/// taken wave-wide before that form was there; with it, 20 loop branches are taken by each
+/// host wave together, nothing is left to widen ("0 branches taken wave-wide"), the program
+/// stays one of 64 lanes and its dispatches are dropped: under water the picture was black
+/// but for the particles (RTX 3060 Laptop, 2026-11-28). `VICTORY_LOOPS_WAVE=0` translated
+/// it; so does this, and the programs that form is for keep it.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    let first = emit_once(c, native, p, st, io, res);
+    let stuck = matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32);
+    if !stuck || !loops_wave(native) {
+        return first;
+    }
+    let was = LOOPS_WAVE_OFF.replace(true);
+    let again = emit_once(c, native, p, st, io, res);
+    LOOPS_WAVE_OFF.set(was);
+    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        match &again {
+            Ok(_) => eprintln!("WAVE-LOOPS left out of the whole program: translated"),
+            Err(e) => eprintln!("WAVE-LOOPS left out of the whole program: {e}"),
+        }
+    }
+    again.or(first)
+}
+
+fn emit_once(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -643,6 +690,13 @@ pub fn emit(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    // The program the Series S profile lights the water's volume with where the
+                    // tiled two do not (`water_shading:CS_TransmissionVolumetrics_bd25dcd5`,
+                    // container 6871d6e4b3ac9a10): of the same shape, translated by no other
+                    // form and its dispatches dropped; widened it translates (17 branches).
+                    // Without it the tiles it is left, beside hulls and where a shadow falls
+                    // on the water, were dark squares on lit water (RTX 3060 Laptop, 2026-11-28).
+                    | [0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
@@ -758,7 +812,7 @@ pub fn emit(
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "no wave32 lowering for this wave64 program",
+                what: NO_WAVE32,
             })
         } else {
             Ok(shader)
@@ -903,7 +957,7 @@ fn widen(
 /// - `2`: every compute program;
 /// - `0`: none, as before.
 fn loops_wave(native: &NativeProgram) -> bool {
-    if native.stage != HwStage::Cs {
+    if native.stage != HwStage::Cs || LOOPS_WAVE_OFF.get() {
         return false;
     }
     match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {

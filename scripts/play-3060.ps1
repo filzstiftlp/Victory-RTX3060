@@ -133,6 +133,12 @@ foreach ($set in @{ VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICT
     if (-not $More.ContainsKey($set.Key)) { $More[$set.Key] = $set.Value }
 }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
+# A least light under the estimate of the indirect light (crates\victory-gpu\src\ambient.rs): the estimate is
+# made of what the picture's own surfaces send out, and a room or a street that only lamps light sends out
+# nothing without the title's rays, which this layer does not trace on NVIDIA's cards: people were shapes on
+# black. Looked at in one run with VICTORY_AMBIENT_FILE: 0.15 left faces black in a night interior, 0.3 lit a
+# room evenly and people at night like a flash, 0.5 was a grey veil. 0.2, shaped by which way a surface faces.
+if (-not $More.ContainsKey('VICTORY_AMBIENT_MIN')) { $More.VICTORY_AMBIENT_MIN = '0.2' }
 # (The estimate of the indirect light is play-foxhound.ps1's, 0.8. This launcher had 2 with one bounce
 # (VICTORY_AMBIENT_ONCE) from 2026-11-27 on the word of two pictures of two runs, 68 of 255 against 52 on a
 # figure against a window: the title's hour had moved on between them. Changed in one scene of one run, seconds
@@ -155,7 +161,20 @@ if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLO
 # layer's texture blocks on (the default) no texture was ever made level by level (resource.rs
 # host_texture_as, mended since), and the switch turns the copies of the levels viewed alone off: every copy
 # took all its levels, eight times the bytes, and whole places were drawn without their textures.
+# (VICTORY_LEVELS_MAX_KB was taken out for one run of 2026-11-28, on the suspicion that it made the ground of
+# the city a patchwork of other textures and plants coloured noise. Without it the prison's walls were black
+# again: 7,443 slots due, the oldest for 1,137 frames, where with it 0 to 57 were. The patchwork was seen
+# with 20,000 slots waiting and "no room": slots that go on showing what they showed while their texture
+# waits, which is the want of room itself and not this. It is back.)
 if (-not $More.ContainsKey('VICTORY_LEVELS_MAX_KB')) { $More.VICTORY_LEVELS_MAX_KB = '1024' }
+# - VICTORY_POOL_SMALL=1: host copies whose first level is 64 KiB or less lie at multiples of 4 KiB in their
+#   block. play-foxhound.ps1 has 0 (every texture at a multiple of 64 KiB) since the device losses of an AMD
+#   card, which read such a texture past the end of its piece. Most host copies here are of a few small levels
+#   (48,263 of them took 1,063 MB in one run): at 64 KiB each, 15,544 copies took 1,783 MB; at 4 KiB, 16,855
+#   took 1,198 MB, and the queue had 477 MB of room where it had none (2026-11-28). The diagnostics build's
+#   check of where this card reads each such texture (pool.rs where_the_card_reads) found none past its piece
+#   in that run. -More @{VICTORY_POOL_SMALL='0'} is the other way, if the card is ever lost.
+if (-not $More.ContainsKey('VICTORY_POOL_SMALL')) { $More.VICTORY_POOL_SMALL = '1' }
 if (-not $More.ContainsKey('VICTORY_CARD_ROOM_FOR_TARGETS_MB')) { $More.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1536' }
 if (-not $More.ContainsKey('VICTORY_TEXTURE_ROOM_PERCENT')) { $More.VICTORY_TEXTURE_ROOM_PERCENT = '94' }
 if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }

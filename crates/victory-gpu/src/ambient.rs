@@ -128,24 +128,52 @@ fn parse(set: &str) -> Set {
 }
 
 fn set() -> Set {
-    if let Some((set, _)) = live() {
-        return set;
+    if let Some(live) = live() {
+        return live.set;
     }
     static SET: OnceLock<Set> = OnceLock::new();
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// What [`live`]'s line says: `VICTORY_AMBIENT`'s value, then ` once` for
+/// `VICTORY_AMBIENT_ONCE=1` and ` min:<level>` for `VICTORY_AMBIENT_MIN`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Live {
+    set: Set,
+    once: bool,
+    min: Option<f32>,
+}
+
+fn parse_live(line: &str) -> Live {
+    let mut words = line.split_whitespace();
+    let set = parse(words.next().unwrap_or(""));
+    let (mut once, mut min) = (false, None);
+    for word in words {
+        if word == "once" {
+            once = true;
+        } else if let Some(level) = word.strip_prefix("min:") {
+            min = parse_min(level);
+        }
+    }
+    Live { set, once, min }
+}
+
+fn parse_min(level: &str) -> Option<f32> {
+    level.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 /// `VICTORY_AMBIENT_FILE=<file>`: what the file's first line says stands in
 /// for `VICTORY_AMBIENT` (and, with ` once` after it, for
-/// `VICTORY_AMBIENT_ONCE=1`), read again every second, so that settings are
+/// `VICTORY_AMBIENT_ONCE=1`; with ` min:<level>`, for `VICTORY_AMBIENT_MIN`),
+/// read again every second, so that settings are
 /// compared in one scene of one run, seconds apart. Between two runs the
 /// title's hour has moved on, and a picture of each says more of the sun than
 /// of the setting: the same window, which no setting here touches, was 147
 /// and 159 of 255 in two runs (2026-11-27).
-fn live() -> Option<(Set, bool)> {
+fn live() -> Option<Live> {
     static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     let file = FILE.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_FILE").map(Into::into)).as_ref()?;
-    type Read = Option<(std::time::Instant, Option<(Set, bool)>)>;
+    type Read = Option<(std::time::Instant, Option<Live>)>;
     static READ: Mutex<Read> = Mutex::new(None);
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
@@ -154,12 +182,28 @@ fn live() -> Option<(Set, bool)> {
     {
         return value;
     }
-    let value = std::fs::read_to_string(file).ok().and_then(|text| {
-        let line = text.lines().next()?.trim();
-        Some((parse(line.trim_end_matches(" once")), line.ends_with(" once")))
-    });
+    let value = std::fs::read_to_string(file).ok().and_then(|text| Some(parse_live(text.lines().next()?)));
     *read = Some((now, value));
     value
+}
+
+/// `VICTORY_AMBIENT_MIN=<level>`: the estimate is never under this much
+/// light (the constant's colour, shaded in creases as it is), whatever the
+/// picture shows. Unset or 0: the estimate alone.
+///
+/// The estimate is made of the light the picture's own surfaces send out: a
+/// room that only lamps light, whose light does not come about without the
+/// title's rays, sends out none, and its estimate is none (a night interior
+/// with people in it was shapes on black, 2026-11-28). The title's rays would
+/// have found the lamps' light on the walls. This is no such light: a level
+/// below which no surface falls, so that what is there can be seen; where the
+/// estimate is above it, nothing changes.
+fn minimum() -> f32 {
+    if let Some(Live { min: Some(min), .. }) = live() {
+        return min;
+    }
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_MIN").ok().and_then(|v| parse_min(&v)).unwrap_or(0.0))
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
@@ -207,8 +251,8 @@ fn specular() -> Option<Specular> {
 /// surface's own (lamps) is counted down as well where the stand-in raised
 /// it: shortcut, no albedo to tell the two apart.
 fn once() -> bool {
-    if let Some((_, once)) = live() {
-        return once;
+    if let Some(live) = live() {
+        return live.once;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
@@ -257,7 +301,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -267,6 +311,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float minimum;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -543,6 +588,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // (LEAST: `VICTORY_AMBIENT_FLOOR`, put in front of this source.)
     found = clamp(found, LEAST * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // (`VICTORY_AMBIENT_MIN`: never under that, whatever the picture shows;
+    // half of it on what faces down, all of it on what faces up, so that a
+    // face or a fold keeps its shape under it.)
+    found = max(found, float3(1.0, 0.98, 0.94) * minimum * open * (0.75 + 0.25 * n.y));
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -821,7 +870,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -831,6 +880,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = minimum().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -838,7 +888,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -889,6 +939,13 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+        // The line of `VICTORY_AMBIENT_FILE`.
+        assert_eq!(parse_live("0.8"), Live { set: Set::Estimate(0.8), once: false, min: None });
+        assert_eq!(parse_live("0.8 once"), Live { set: Set::Estimate(0.8), once: true, min: None });
+        assert_eq!(parse_live(" 2 min:0.25 once "), Live { set: Set::Estimate(2.0), once: true, min: Some(0.25) });
+        assert_eq!(parse_live("constant:0.5 min:x"), Live { set: Set::Constant(0.5), once: false, min: None });
+        assert_eq!(parse_live(""), Live { set: Set::Off, once: false, min: None });
+        assert_eq!(parse_min("-1"), None);
     }
 
     #[test]
