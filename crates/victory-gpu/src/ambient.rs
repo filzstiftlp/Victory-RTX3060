@@ -1178,8 +1178,8 @@ mod tests {
             ("BOUND", s!("bound_light")),
         ];
         for (part, entry) in passes {
-            let code = crate::host::compile(&format!("#define {part}
-{SOURCE}"), entry, s!("cs_5_1"));
+            // (LEAST: `VICTORY_AMBIENT_FLOOR`'s share, which `make` puts in front of the source.)
+            let code = crate::host::compile(&format!("#define {part}\n#define LEAST 0.2\n{SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
     }

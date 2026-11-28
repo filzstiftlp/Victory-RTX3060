@@ -742,6 +742,13 @@ pub(crate) fn before_present(
         }
     }
     let on = prepared && wanted;
+    // Black bars (a cutscene's, above and below its picture) are the same in the colour without the
+    // interface and in what is presented: FidelityFX took them for scene, and a generated frame had rows
+    // of the picture in them where the frame before and after it had black (`bars`).
+    let hudless = match hudless {
+        Some((texture, state)) if on => Some(super::bars::marked(device, list, &texture, state).unwrap_or((texture, state))),
+        other => other,
+    };
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),

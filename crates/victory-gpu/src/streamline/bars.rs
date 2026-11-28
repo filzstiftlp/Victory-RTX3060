@@ -1,0 +1,255 @@
+//! Black bars under FSR 3 frame generation: what is black near the top and the bottom of the
+//! colour without the interface is told to FidelityFX as not being the scene.
+//!
+//! FidelityFX's frame interpolation tells the interface from the scene by comparing the colour
+//! without the interface with what is presented, pixel by pixel
+//! (`ffx_frameinterpolation_inpainting.h`, `computeInpainting`): where the two differ at all the
+//! generated frame takes the presented pixel (`CalculateStaticContentFactor` is 1 against
+//! black), where they are the same it keeps the interpolated one. The bars a cutscene has above
+//! and below its picture are black in both, so they are interpolated as scene: its samples of the
+//! frame before and after are turned down only outside the generation rectangle
+//! (`SampleTextureBilinear`), which is the whole back buffer here, and a generated frame shows
+//! in the bars what the motion vectors and the optical flow bring over from the picture. The
+//! frame the title rendered shows black there, and the two alternate. Looked at in 19 pictures of
+//! the first boat mission's opening with frame generation on (2026-11-28): the bars of 13 black,
+//! of 6 with rows of the picture in them, up to 49 of 255 in a picture a third the size.
+//! (AMD's own remedy, `generationRect` "in case only a part of the screen is used e.g. due to
+//! movie bars", maps the depth and the motion vectors onto that rectangle
+//! (`ffx_frameinterpolation.cpp`: the colour rectangle is the interpolation rectangle): the
+//! title's are of the whole picture, so they would have to be cut to it first.)
+//!
+//! Here FidelityFX is given a copy of the colour without the interface in which every black
+//! pixel of the rows near the top and the bottom that are black from end to end (at eight places
+//! across them) is a little blue (8 of 255): that is not what is presented, so the generated
+//! frame has what is presented there, the bars and whatever the interface draws on them. Nothing
+//! else changes: the copy is read by frame generation alone.
+//!
+//! Not looked at in the game yet (2026-11-28): written from FidelityFX's published source and
+//! the pictures above.
+//!
+//! `VICTORY_FSR_BARS=<percent of the height at each end>`: 20 unless set; 50 is the whole
+//! picture; 0: no copy, as before.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{PCSTR, s};
+
+const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL)"
+Texture2D<float4> scene : register(t0);
+cbuffer Ends : register(b0) { uint rows; };
+[RootSignature(RS)]
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(RS)]
+float4 ps(float4 at : SV_Position) : SV_Target {
+    uint width, height;
+    scene.GetDimensions(width, height);
+    float4 s = scene.Load(int3(at.xy, 0));
+    uint y = (uint)at.y;
+    if ((y < rows || y + rows >= height) && !any(s.rgb)) {
+        // A bar's row is black from end to end: looked at in eight places across it, so that a
+        // black spot of the scene itself (a night sky beside a lamp) is left to be interpolated.
+        bool bar = true;
+        for (uint k = 0; k < 8; k++) {
+            bar = bar && !any(scene.Load(int3((2 * k + 1) * width / 16, y, 0)).rgb);
+        }
+        if (bar) s.b = 8.0 / 255.0;
+    }
+    return s;
+}
+"#;
+
+/// The copies kept: a present reads its own when it runs, and presents are a few ahead of the
+/// card at the most.
+const SLOTS: usize = 4;
+/// The state the copies are in between their draws, and as FidelityFX is told.
+const READ: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+
+/// The rows at each end, in percent of the height (`VICTORY_FSR_BARS`; 0: off).
+fn percent() -> u32 {
+    static PERCENT: OnceLock<u32> = OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_FSR_BARS").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(20).min(50)
+    })
+}
+
+struct Marker {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// What the copies were made for.
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    /// Each copy with the heap of the view of the texture it is drawn from.
+    slots: Vec<(ID3D12Resource, ID3D12DescriptorHeap)>,
+    next: usize,
+}
+
+// SAFETY: D3D12 objects are free-threaded; used under the lock.
+unsafe impl Send for Marker {}
+
+static MARKER: Mutex<Option<Marker>> = Mutex::new(None);
+/// The pipeline or a copy could not be made: not tried again.
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let mut code: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; the out pointer is ours.
+    unsafe {
+        D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("bars"), None, None, entry, target, 0, 0, &mut code, None)?;
+    }
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+fn make(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<Marker> {
+    let (vs, ps) = (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?);
+    // SAFETY: the blobs' own bytes, alive through the calls; plain object creation.
+    unsafe {
+        let bytes = |b: &ID3DBlob| std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
+        let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: code(&vs),
+            PS: code(&ps),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = format;
+        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+        let mut slots = Vec::with_capacity(SLOTS);
+        for _ in 0..SLOTS {
+            let mut texture: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                READ,
+                None,
+                &mut texture,
+            )?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            slots.push((texture.ok_or_else(windows::core::Error::empty)?, views));
+        }
+        Ok(Marker { root, pso, size, format, slots, next: 0 })
+    }
+}
+
+/// Into `list` (our present's, open): a copy of `source`, the colour without the interface,
+/// which is in `state` as the list runs and stays in it, with what is black near the top and
+/// the bottom marked. The copy and the state it is left in; `None` if this is turned off, the
+/// texture is typeless, or the copy could not be made: then `source` itself is given to
+/// FidelityFX, as before.
+pub(super) fn marked(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    state: u32,
+) -> Option<(ID3D12Resource, u32)> {
+    let percent = percent();
+    if percent == 0 || FAILED.load(Relaxed) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // SAFETY: a live texture.
+    let desc = unsafe { source.GetDesc() };
+    // (A typeless plane's copy would be of another format than the context was made for.)
+    let format = crate::compose::view(&desc).filter(|f| *f == desc.Format)?;
+    let size = [desc.Width as u32, desc.Height];
+    let mut guard = MARKER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|m| m.size != size || m.format != format) {
+        // (What was recorded with the old copies has run before they go.)
+        crate::host::settle_now(crate::host::WHY_SYNC);
+        *guard = None;
+    }
+    if guard.is_none() {
+        match make(device, size, format) {
+            Ok(m) => {
+                tracing::info!(
+                    ?size,
+                    format = format.0,
+                    percent,
+                    "FSR 3 frame generation: what is black near the top and the bottom of the colour without the interface is marked, so that black bars stay as they are presented (VICTORY_FSR_BARS=0: not)"
+                );
+                *guard = Some(m);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "FSR 3 frame generation: the copy that marks black bars could not be made; they are interpolated, as before");
+                FAILED.store(true, Relaxed);
+                return None;
+            }
+        }
+    }
+    let m = guard.as_mut()?;
+    let slot = m.next;
+    m.next = (m.next + 1) % m.slots.len();
+    let (target, views) = &m.slots[slot];
+    let state = D3D12_RESOURCE_STATES(state as i32);
+    let sampled = state.contains(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    let rows = size[1] * percent / 100;
+    // SAFETY: an open list; live textures in the states told; the view is made in a heap no
+    // present in flight reads (the ring is longer than the presents ahead of the card).
+    unsafe {
+        device.CreateShaderResourceView(
+            Some(source),
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            }),
+            views.GetCPUDescriptorHandleForHeapStart(),
+        );
+        let mut before = vec![crate::host::transition(target, READ, D3D12_RESOURCE_STATE_RENDER_TARGET)];
+        if !sampled {
+            before.push(crate::host::transition(source, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        }
+        list.ResourceBarrier(&before);
+        let rtv = host.rtv(Some(target), None);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.SetDescriptorHeaps(&[Some(views.clone())]);
+        list.SetGraphicsRootSignature(&m.root);
+        list.SetPipelineState(&m.pso);
+        list.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+        list.SetGraphicsRoot32BitConstant(1, rows, 0);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.RSSetViewports(&[D3D12_VIEWPORT { Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.DrawInstanced(3, 1, 0, 0);
+        let mut after = vec![crate::host::transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, READ)];
+        if !sampled {
+            after.push(crate::host::transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
+        }
+        list.ResourceBarrier(&after);
+    }
+    Some((target.clone(), READ.0 as u32))
+}
