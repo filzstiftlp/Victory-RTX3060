@@ -349,11 +349,47 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
         SAID.store(n / 1000, Ordering::Relaxed);
+        let by: Vec<String> = RESIDENT_KINDS
+            .iter()
+            .zip(&RESIDENT_BY)
+            .filter(|(_, n)| n[0].load(Ordering::Relaxed) > 0)
+            .map(|(kind, n)| format!("{} {kind} ({:.0} ms)", n[0].load(Ordering::Relaxed), n[1].load(Ordering::Relaxed) as f64 / 1000.0))
+            .collect();
         tracing::info!(
-            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms",
+            "new memory waited for (VICTORY_WAIT_RESIDENT=0: not), since the start: {n} times, {:.1} ms, the longest {:.1} ms; of them {}",
             RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0,
-            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0
+            RESIDENT[2].load(Ordering::Relaxed) as f64 / 1000.0,
+            by.join(", ")
         );
+    }
+    made
+}
+
+/// What [`resident_of`] is asked for, by its number.
+const RESIDENT_KINDS: [&str; 8] = [
+    "of no kind told",
+    "upload buffers (staging, lists' scratch)",
+    "windows of title memory in the PC's memory",
+    "card copies of title buffers",
+    "buffers shaders write",
+    "depth textures' twins",
+    "host copies of textures",
+    "blocks of textures",
+];
+
+/// Times and microseconds of [`resident_of`], by kind.
+static RESIDENT_BY: [[std::sync::atomic::AtomicU64; 2]; 8] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 8];
+
+/// [`resident`], with what the memory is for (a number of [`RESIDENT_KINDS`]): which kinds are made over and
+/// over is said with the waits. In a scene that stood still 54 a second were made, each a wait of half a
+/// millisecond and some of them of 0.3 s and more (the title's boat mission, 2026-11-28).
+pub(crate) fn resident_of(kind: usize, device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    let started = std::time::Instant::now();
+    let made = resident(device, object);
+    if wait_resident() {
+        let by = &RESIDENT_BY[kind.min(RESIDENT_BY.len() - 1)];
+        by[0].fetch_add(1, Ordering::Relaxed);
+        by[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     made
 }
@@ -9563,7 +9599,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_of(1, &self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10754,7 +10790,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_of(2, &self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10843,7 +10879,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_of(3, &self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10896,7 +10932,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_of(4, &self.device, b))).and_then(|()| mapped(&self.device));
         match made {
             Ok(()) => buffer,
             Err(e) => {
