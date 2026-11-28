@@ -200,6 +200,17 @@ foreach ($set in @{ VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1' }.GetEnumera
 # refused; all nineteen it brings back pass dxil.dll's validator, `victory translate --list --validate` with
 # VICTORY_HOST_WAVE=32). -More @{VICTORY_LDS_WRITE_ONLY_OK=''} is the tree's way.
 if (-not $More.ContainsKey('VICTORY_LDS_WRITE_ONLY_OK')) { $More.VICTORY_LDS_WRITE_ONLY_OK = '1' }
+# One folder for what the layer keeps (its caches, the title's saves) whoever starts this: %USERPROFILE%\victory-home,
+# if it is there (VICTORY_HOME, crates\victory-core\src\config.rs). A process started from a packaged desktop app
+# (MSIX: the Claude app this fork is worked on from) has the files it makes under %LOCALAPPDATA% kept in the
+# package's own copy of it, so the preloads made from there and the saves of the runs started from there were not
+# where a start from the desktop looks: 221,767 translations, the pipelines' stores and the saves in
+# Packages\<the app>\LocalCache\Local\victory, 18 files in the real %LOCALAPPDATA%\victory (2026-11-29). A folder
+# outside AppData is the same one from both.
+if (-not $More.ContainsKey('VICTORY_HOME')) {
+    $shared = Join-Path $env:USERPROFILE 'victory-home'
+    if ($env:VICTORY_HOME) { $More.VICTORY_HOME = $env:VICTORY_HOME } elseif (Test-Path $shared) { $More.VICTORY_HOME = $shared }
+}
 # A store of the title's that faults on a guarded page is done beside the guard, in place of the block opened
 # under the write tracker's lock (crates\victory-gpu\src\titlewrite.rs; the tree has it off unless asked for).
 # KyleS98/VIctory-Neo has it on and measured it by turns in one run, 32.60 to 31.17 ms a frame in the prologue's
