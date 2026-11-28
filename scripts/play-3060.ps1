@@ -188,6 +188,18 @@ foreach ($set in @{ VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICT
 foreach ($set in @{ VICTORY_BVH_MISS = '1'; VICTORY_NAN_SCRUB = '1' }.GetEnumerator()) {
     if (-not $More.ContainsKey($set.Key)) { $More[$set.Key] = $set.Value }
 }
+# A third one of that key, which `victory play` leaves off: VICTORY_LDS_WRITE_ONLY_OK=1. Since 075785eb a wave64
+# compute program that only writes shared memory where not every lane runs is translated for 32-lane waves only
+# with a proof that its two host waves cannot write over each other (crates\victory-shader\src\emit\lds.rs);
+# without one it is refused and its dispatches are dropped. On this card that took sixteen programs of the title
+# that translated before (36 refused in place of 20, preload of 2026-11-28), nine of them in the pipelines the
+# game makes: the trees' culling (InstanceCulling:CS_Tree_BatchCull and its five variants), the water's
+# classification (water_shading:CS_Classification_Water), the indirect light's gather
+# (indirect_diffuse_lighting:CS_DeferredGather_Shared and _Mixed) and its probes' rays and filter, a shadow
+# trace and the projected decals' classification. With the switch they translate as they did until then (17
+# refused; all nineteen it brings back pass dxil.dll's validator, `victory translate --list --validate` with
+# VICTORY_HOST_WAVE=32). -More @{VICTORY_LDS_WRITE_ONLY_OK=''} is the tree's way.
+if (-not $More.ContainsKey('VICTORY_LDS_WRITE_ONLY_OK')) { $More.VICTORY_LDS_WRITE_ONLY_OK = '1' }
 # A store of the title's that faults on a guarded page is done beside the guard, in place of the block opened
 # under the write tracker's lock (crates\victory-gpu\src\titlewrite.rs; the tree has it off unless asked for).
 # KyleS98/VIctory-Neo has it on and measured it by turns in one run, 32.60 to 31.17 ms a frame in the prologue's
