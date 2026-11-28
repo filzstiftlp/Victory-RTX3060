@@ -3216,6 +3216,13 @@ impl State {
                 if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
                     PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
                 }
+                // A backlog gets more of the frame ([`backlog_cap_ms`]), and one run may
+                // take all that is left of it. Not while the card has no room: the slots
+                // that want a host texture stay due then, and more time would go into
+                // looking at them again.
+                let (cap, step) = if room { backlog_cap_ms(cap, on_time) } else { (cap, 0) };
+                let span = if step == 0 { span } else { span.max(std::time::Duration::from_millis(cap)) };
+                PASS_BACKLOG[step].fetch_add(1, Ordering::Relaxed);
                 pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
             }
             _ => span,
@@ -5982,6 +5989,40 @@ fn texspk_pass_ms() -> Option<u64> {
     })
 }
 
+/// Runs of the frame's pass by what [`backlog_cap_ms`] gave them, since the start: the
+/// plain cap, and 3, 6 and 12 times it.
+pub(crate) static PASS_BACKLOG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The frame's cap ([`texspk_pass_ms`]) for a pass that found `due` slots due, and which
+/// step that is (0: the plain cap): 3 times the cap from 256 slots, 6 times from 1,024 and
+/// 12 times from 4,096, which is all a pass takes (`VICTORY_TEXSPK_BACKLOG=0`: the plain cap
+/// always, as before).
+///
+/// Why: the cap spreads a backlog over as many frames as it takes, and every one of those
+/// frames costs its whole length again. At a scene's first frame of the opening (a new
+/// game, the car park of "nine months ago", RTX 3060 Laptop, 2026-11-28) 12,908 slots were
+/// due at once; at 8 ms a frame the pass served some 6,000 in five seconds and the oldest
+/// slot had waited 107 frames, 15 seconds of ground and cars without their textures at 9 to
+/// 13 frames a second. The pass serves about 5.5 textures a millisecond there: the same
+/// backlog is 2.3 s of the pass, over some 25 longer frames at 96 ms.
+fn backlog_cap_ms(cap_ms: u64, due: usize) -> (u64, usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXSPK_BACKLOG").is_none_or(|v| v != "0")) {
+        return (cap_ms, 0);
+    }
+    backlog_cap_for(cap_ms, due)
+}
+
+fn backlog_cap_for(cap_ms: u64, due: usize) -> (u64, usize) {
+    let (times, step) = match due {
+        0..=255 => (1, 0),
+        256..=1023 => (3, 1),
+        1024..=4095 => (6, 2),
+        _ => (12, 3),
+    };
+    (cap_ms.saturating_mul(times).min(1000), step)
+}
+
 /// A run's time within the frame's cap of `cap_ms` milliseconds when the
 /// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
 fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
@@ -6018,6 +6059,21 @@ mod tests {
         assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
         // Spent: nothing (the run stops at its first slot).
         assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_backlog_gets_more_of_the_frame() {
+        use super::backlog_cap_for;
+        // Few slots due: the plain cap.
+        assert_eq!(backlog_cap_for(8, 0), (8, 0));
+        assert_eq!(backlog_cap_for(8, 255), (8, 0));
+        // More with more of them, up to what a pass takes.
+        assert_eq!(backlog_cap_for(8, 256), (24, 1));
+        assert_eq!(backlog_cap_for(8, 1024), (48, 2));
+        assert_eq!(backlog_cap_for(8, 4096), (96, 3));
+        assert_eq!(backlog_cap_for(8, 20_000), (96, 3));
+        // Never past the second the cap itself may be.
+        assert_eq!(backlog_cap_for(1000, 4096), (1000, 3));
     }
 
     #[test]

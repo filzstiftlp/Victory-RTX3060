@@ -1030,8 +1030,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             return;
         };
         // (With `VICTORY_LEVELS_MAX_KB`: both sides with every level.)
-        crate::resource::whole_for_copies(dst);
-        crate::resource::whole_for_copies(src);
+        if crate::resource::whole_for_copies(dst) {
+            crate::texture::upload_again(list, dst);
+        }
+        if crate::resource::whole_for_copies(src) {
+            crate::texture::upload_again(list, src);
+        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1062,6 +1066,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            slots_follow(list, dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1105,6 +1110,67 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Whether the title's copy into host texture `to` writes every texel it holds: a texture of
+/// one level and one layer (or a volume), written from its corner by a whole subresource of
+/// the source, or a box of one, at least as large. The zeros a first copy into a texture of
+/// the title's is given ahead (see [`copy_texture_region`]) would all be written over then:
+/// such a copy is given none (`VICTORY_ZEROS_COVERED=0`: zeros always, as before).
+#[cfg(windows)]
+fn covers_all(
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    dst: &CopyLocation,
+    at: [u32; 3],
+    src: &CopyLocation,
+    source_box: *const [u32; 6],
+) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const FOOTPRINT: u32 = 1;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_ZEROS_COVERED").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { to.GetDesc() };
+    let volume = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if d.MipLevels != 1 || (!volume && d.DepthOrArraySize != 1) || d.SampleDesc.Count > 1 {
+        return false;
+    }
+    if dst.kind == FOOTPRINT || dst.footprint.offset as u32 != 0 || at != [0, 0, 0] {
+        return false;
+    }
+    let whole = [d.Width, u64::from(d.Height), if volume { u64::from(d.DepthOrArraySize) } else { 1 }];
+    // What the copy takes of its source.
+    // SAFETY: the title's box, if it passed one.
+    let taken = match unsafe { source_box.as_ref() } {
+        Some(&[left, top, front, right, bottom, back]) => {
+            [right.saturating_sub(left), bottom.saturating_sub(top), back.saturating_sub(front)].map(u64::from)
+        }
+        None if src.kind == FOOTPRINT => src.footprint.extent().map(u64::from),
+        None => {
+            let Some(texture) = crate::resource::host_resource(src.resource) else {
+                return false;
+            };
+            // SAFETY: a live resource.
+            let s = unsafe { texture.GetDesc() };
+            let level = src.footprint.offset as u32 % u32::from(s.MipLevels).max(1);
+            let deep = s.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            covered_extent([s.Width, u64::from(s.Height), if deep { u64::from(s.DepthOrArraySize) } else { 1 }], level)
+        }
+    };
+    covers(taken, whole)
+}
+
+/// The width, height and depth of level `level` of a texture whose first level has `first`.
+fn covered_extent(first: [u64; 3], level: u32) -> [u64; 3] {
+    first.map(|n| (n >> level.min(63)).max(1))
+}
+
+/// Whether a region of `taken` texels a side, written from a texture's corner, is all of a
+/// texture of `whole`.
+fn covers(taken: [u64; 3], whole: [u64; 3]) -> bool {
+    taken.iter().zip(whole).all(|(&taken, whole)| taken >= whole)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1132,9 +1198,14 @@ extern "system" fn copy_texture_region(
         };
         // (With `VICTORY_LEVELS_MAX_KB`: a texture copied by the title's level
         // numbers has every level its views show.)
-        crate::resource::whole_for_copies(dst.resource);
-        if src.kind != FOOTPRINT {
-            crate::resource::whole_for_copies(src.resource);
+        // (A host copy made anew for that holds nothing: filled from title memory first, on
+        // this list's prelude or at this place of it, whatever the list listed of the one
+        // before.)
+        if crate::resource::whole_for_copies(dst.resource) {
+            crate::texture::upload_again(list, dst.resource);
+        }
+        if src.kind != FOOTPRINT && crate::resource::whole_for_copies(src.resource) {
+            crate::texture::upload_again(list, src.resource);
         }
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
@@ -1255,7 +1326,12 @@ extern "system" fn copy_texture_region(
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    // (None where the copy itself writes all the texture holds.)
+                    if covers_all(to, &dst, [x, y, z], &src, source_box) {
+                        crate::texture::zeros_spared();
+                    } else {
+                        crate::texture::zeros(list, host, to);
+                    }
                 }
             } else {
                 crate::texture::upload(list, dst.resource, to);
@@ -1271,6 +1347,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        slots_follow(list, dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1318,6 +1395,31 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// The card writes title texture `resource` in `list` (a copy the title asked for): if its host
+/// copy took the place of one with fewer levels, the slots that show the old one are made
+/// again from it once this list has run.
+///
+/// They are made again after the upload of the new copy (`texture.rs` `upload_from`), and a
+/// texture the card writes has no upload from then on: with `VICTORY_LEVELS_MAX_KB`, the atlas
+/// the title copies a character's baked decals into had a host copy from its second level, was
+/// given every level at the title's first copy into it (`crate::resource::whole_for_copies`),
+/// and its slots went on showing the first copy, which held what title memory did before any
+/// bake: a face in coloured noise (the dormitory, 2026-11-28).
+#[cfg(windows)]
+fn slots_follow(list: &crate::host::HostList, resource: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return;
+    };
+    if !copy.grown.swap(false, Relaxed) {
+        return;
+    }
+    if let Some((at, _)) = crate::resource::texture_memory(resource) {
+        let start = at as u64;
+        list.defer_host(move || crate::descriptor::host::levels_changed_after(start));
+    }
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -2518,6 +2620,25 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A first copy into a texture is given no zeros ahead only if it writes all of it.
+    #[test]
+    fn a_copy_of_the_whole_texture_covers_it() {
+        let screen = [1920, 1080, 1];
+        // The whole of a source as large, or a box of it as large.
+        assert!(covers(screen, screen));
+        assert!(covers([2560, 1440, 1], screen));
+        // A part: a baked decoration of 256x256 in an atlas of 2048x2048.
+        assert!(!covers([256, 256, 1], [2048, 2048, 1]));
+        assert!(!covers([1920, 1079, 1], screen));
+        // A slice of a volume.
+        assert!(!covers([64, 64, 1], [64, 64, 64]));
+        // A source's smaller level: half a side each, never less than a texel.
+        assert_eq!(covered_extent([1920, 1080, 1], 0), [1920, 1080, 1]);
+        assert_eq!(covered_extent([1920, 1080, 1], 1), [960, 540, 1]);
+        assert_eq!(covered_extent([4, 4, 1], 5), [1, 1, 1]);
+        assert!(!covers(covered_extent([1920, 1080, 1], 1), screen));
+    }
 
     /// Only the oldest idle lists, those past the age, are stale (memory
     /// stack by skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0).

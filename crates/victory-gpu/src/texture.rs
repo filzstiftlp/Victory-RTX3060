@@ -773,6 +773,17 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    upload_listed_or_again(list, resource, first, false);
+}
+
+/// [`upload`] of a host copy that has just taken the place of another (it holds nothing yet),
+/// in a list that may have recorded the upload of the one before: recorded whatever the list
+/// has listed of the texture.
+pub(crate) fn upload_again(list: &HostList, resource: This) {
+    upload_listed_or_again(list, resource, 0, true);
+}
+
+fn upload_listed_or_again(list: &HostList, resource: This, first: u32, again: bool) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -786,10 +797,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    let listed = !list.first_use(upload_key(resource, first));
+    if listed && !again {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
+    if !list.first_use(resource as usize) && staged_from(resource) <= first && !again {
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {
@@ -1192,6 +1204,52 @@ impl Drop for Claimed {
     }
 }
 
+/// About the zeros a first copy into a texture of the title's is given ahead ([`zeros`]), since
+/// the start: textures given them and the bytes of those zeros; first copies that wrote the whole
+/// texture themselves and were given none ([`zeros_spared`]); and textures whose zeros came from a
+/// buffer of the list's own, made for them, for want of the one all lists share.
+pub(crate) static ZEROS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A first copy into a texture that writes all of it: no zeros for it (`crate::list`).
+pub(crate) fn zeros_spared() {
+    ZEROS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Upload memory of `bytes` or more that holds zeros and nothing else, for every list to copy
+/// from; `None` for more than [`ZEROS_MOST`], or if it cannot be made.
+///
+/// Why one for all: each first copy into a texture of the title's made a buffer of the
+/// texture's size, wrote it full of zeros and kept it until its list was reset. The title
+/// copies into a dozen new textures of the screen's size a frame (1920x1080 of eight bytes a
+/// texel, 15.8 MiB each), and their lists live some sixteen submissions more: 198 such
+/// buffers stood in the PC's memory at once, 3.1 GB of the process's 19 (RTX 3060 Laptop,
+/// the open world, 2026-11-28), on a PC whose memory was all taken. Nothing writes this one
+/// after its making, so the lists need none of their own; a larger one replaces it when one
+/// is asked for, and the lists that copy from the smaller keep that alive until they are reset.
+fn zero_source(host: &crate::host::Host, bytes: u64) -> Option<ID3D12Resource> {
+    static SOURCE: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
+    if bytes > ZEROS_MOST {
+        return None;
+    }
+    let mut source = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buffer, size)) = source.as_ref()
+        && *size >= bytes
+    {
+        return Some(buffer.clone());
+    }
+    let size = bytes.next_power_of_two().max(32 << 20);
+    let (buffer, data) = host.upload_buffer(size)?;
+    crate::host::name(&buffer, || format!("zeros for first copies into textures {size:#x}"));
+    // SAFETY: a mapped buffer of `size` bytes, just made.
+    unsafe { std::ptr::write_bytes(data, 0, size as usize) };
+    *source = Some((buffer.clone(), size));
+    Some(buffer)
+}
+
+/// The most bytes of zeros [`zero_source`] holds for all lists; a texture of more gets a buffer
+/// of its list's own, as before.
+const ZEROS_MOST: u64 = 256 << 20;
+
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
@@ -1209,11 +1267,31 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
-        return;
+    // The zeros all lists share (`VICTORY_ZEROS_SHARED=0`: a buffer of the list's own each
+    // time, as before), which the list holds until it is reset as it would its own.
+    static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let shared = if *SHARED.get_or_init(|| std::env::var_os("VICTORY_ZEROS_SHARED").is_none_or(|v| v != "0")) {
+        zero_source(host, bytes)
+    } else {
+        None
     };
-    // SAFETY: a mapped buffer of `bytes` bytes, just made.
-    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    let buffer = match shared {
+        Some(buffer) => {
+            list.keep(&buffer);
+            buffer
+        }
+        None => {
+            let Some((buffer, data)) = list.upload(host, bytes) else {
+                return;
+            };
+            // SAFETY: a mapped buffer of `bytes` bytes, just made.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            ZEROS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buffer
+        }
+    };
+    ZEROS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ZEROS[1].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

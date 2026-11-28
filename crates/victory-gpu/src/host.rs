@@ -2380,16 +2380,46 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// The spare scratch chunks kept through the trim under memory pressure ([`trim_spare_chunks`]):
+/// the ones given back last, which the next lists take first.
+const SPARE_UNDER_PRESSURE: u64 = 64 << 20;
+
+/// Drops spare scratch chunks kept idle when host memory is pressured, but for the
+/// [`SPARE_UNDER_PRESSURE`] bytes given back last (`VICTORY_SPARE_UNDER_PRESSURE_MB`; 0: all
+/// of them, as before).
+///
+/// Why some stay: the sweep runs this every second while the PC's memory is short, and on a
+/// 32 GiB PC with this title it is short from the first minute to the last (commit under
+/// 4 GiB free: every session of 2026-11-28). All the spare chunks went each second, at most
+/// 128 MiB of them, and the lists of the same second made theirs anew: an upload buffer made,
+/// waited for until resident and mapped, its pages zeroed at their first write. That session
+/// waited 121,000 times for new memory, 85 s of its 26 minutes.
 fn trim_spare_chunks() {
+    static KEEP: OnceLock<u64> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var("VICTORY_SPARE_UNDER_PRESSURE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(SPARE_UNDER_PRESSURE, |mb| mb.min(1024) << 20)
+    });
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
         }
-        spare.bytes = 0;
-        spare.low = 0;
-        std::mem::take(&mut spare.kept)
+        // From the newest back, what fits in `keep` stays.
+        let (mut kept_bytes, mut from) = (0u64, spare.kept.len());
+        while from > 0 && kept_bytes + spare.kept[from - 1].1 <= keep {
+            kept_bytes += spare.kept[from - 1].1;
+            from -= 1;
+        }
+        if from == 0 {
+            return;
+        }
+        let freed: Vec<(Chunk, u64)> = spare.kept.drain(..from).collect();
+        spare.bytes = kept_bytes;
+        spare.low = spare.low.min(kept_bytes);
+        freed
     };
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
@@ -9794,6 +9824,36 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
+                }
+                {
+                    let [given, bytes, spared, own] = [0, 1, 2, 3].map(|i| crate::texture::ZEROS[i].load(Ordering::Relaxed));
+                    let alive = ALIVE.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "first copies into textures of the title's, since the start: {given} given zeros ahead ({} MB of zeros; \
+                         {own} of them from a buffer of their list's own, VICTORY_ZEROS_SHARED=0: all), {spared} given none as \
+                         the copy wrote the whole texture (VICTORY_ZEROS_COVERED=0: zeros always); upload memory the lists \
+                         hold now: {} host lists, {} scratch chunks of {} MB ({} MB of them kept for the next list), {} other \
+                         buffers of {} MB",
+                        bytes >> 20,
+                        alive[0],
+                        alive[1],
+                        alive[2] >> 20,
+                        alive[4] >> 20,
+                        alive[6],
+                        alive[7] >> 20
+                    );
+                }
+                {
+                    let [plain, three, six, twelve] =
+                        [0, 1, 2, 3].map(|i| crate::draw::PASS_BACKLOG[i].load(Ordering::Relaxed));
+                    if plain + three + six + twelve > 0 {
+                        tracing::info!(
+                            "the frame's time for the pass over textures picked by index (VICTORY_TEXSPK_PASS_MS), more of it \
+                             for a backlog (VICTORY_TEXSPK_BACKLOG=0: not), runs since the start: {plain} with the plain cap, \
+                             {three} with 3 times it (256 slots due or more), {six} with 6 times (1,024), {twelve} with 12 \
+                             times (4,096, all a pass takes)"
+                        );
+                    }
                 }
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);

@@ -694,9 +694,16 @@ fn emit_once(
                     // tiled two do not (`water_shading:CS_TransmissionVolumetrics_bd25dcd5`,
                     // container 6871d6e4b3ac9a10): of the same shape, translated by no other
                     // form and its dispatches dropped; widened it translates (17 branches).
-                    // Without it the tiles it is left, beside hulls and where a shadow falls
-                    // on the water, were dark squares on lit water (RTX 3060 Laptop, 2026-11-28).
+                    // With it the open water has its light again (RTX 3060 Laptop, 2026-11-28);
+                    // the dark squares where a shadow falls on the water stayed.
                     | [0xc4, 0x0b, 0xd9, 0x53, 0x09, 0x6e, 0x88, 0x25, 0xce, 0x64, 0x50, 0xb5, 0x53, 0xf1, 0x23, 0x5c]
+                    // Its twin (`..._VolumePortalsOnly_bd25dcd5`, container a10179ab7eda0dc3):
+                    // the same code but for some 400 bytes, the same 17 branches widened, and
+                    // dropped the same way ("shader does not translate" for a10179ab7eda0dc3 in
+                    // every run's log on this card). Widened it translates and validates.
+                    // (Seen while it was dropped: a dark block of tiles on the water under a
+                    // bridge's shadow, around the boat, in the first boat mission.)
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];

@@ -48,6 +48,12 @@ if (-not ('Win.Power' -as [type])) {
 }
 [void][Win.Power]::SetThreadExecutionState([uint32]'0x80000001')   # continuous, the system is required
 $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves
+# The switch the title is started with that is part of what tells one set of translations from another
+# (crates\victory-gpu\src\shader_cache.rs): without it here, `shaders` and `warm` worked on translations the
+# title never asks for, and the title translated every shader again at its first use (2,131 in the first
+# eight minutes of a run right after a `shaders` without it, 2026-11-28). The F1 menu's PRELOAD SHADERS runs
+# with the title's own switches and needs none of this.
+$env:VICTORY_EARLY_DEPTH = '1'
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('warm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $what = @('warm'); if ($Used) { $what += '--used' }; if ($Jobs -gt 0) { $what += '--jobs', "$Jobs" }

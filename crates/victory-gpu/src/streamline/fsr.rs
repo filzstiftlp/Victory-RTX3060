@@ -47,6 +47,11 @@ const CREATE_FRAMEGENERATION_HUDLESS: u64 = 0x0002_0009;
 const CREATE_SWAPCHAIN_FOR_HWND_DX12: u64 = 0x0003_0006;
 const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 const DISPATCH_WAIT_FOR_PRESENTS_DX12: u64 = 0x0003_0007;
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12` (sub-id 0x08 of the swap chain's
+/// effect, `ffx_api_framegeneration_dx12.h`), and its key for the frame pacing's tuning
+/// (`FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING`).
+const CONFIGURE_SWAPCHAIN_KEYVALUE_DX12: u64 = 0x0003_0008;
+const SWAPCHAIN_KEY_FRAMEPACINGTUNING: u64 = 2;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
 const SWAPCHAIN_VERSION: u32 = 4 << 22;
@@ -199,6 +204,44 @@ struct CreateFrameGeneration {
 struct CreateBackend {
     header: Header,
     device: *mut c_void,
+}
+
+/// `ffxConfigureDescFrameGenerationSwapChainKeyValueDX12`.
+#[repr(C)]
+struct ConfigureSwapChainKeyValue {
+    header: Header,
+    key: u64,
+    value: u64,
+    pointer: *mut c_void,
+}
+
+/// `FfxApiSwapchainFramePacingTuning` (`ffx_framegeneration_api_types.h`): the pacing's sleep
+/// is short of the frame time by `variance_factor` of the frame times' variance and by
+/// `safety_margin_ms`; `allow_hybrid_spin` lets the pacing loop sleep (it spins for
+/// `hybrid_spin_time` timer resolution units, 2 the least that is advised);
+/// `allow_wait_on_fence` waits for a fence with `WaitForSingleObject` in place of spinning.
+#[repr(C)]
+struct FramePacingTuning {
+    safety_margin_ms: f32,
+    variance_factor: f32,
+    allow_hybrid_spin: bool,
+    hybrid_spin_time: u32,
+    allow_wait_on_fence: bool,
+}
+
+/// Whether the swap chain's pacing thread may sleep (`VICTORY_FSR_PACING_SLEEP`, on unless
+/// `0`).
+///
+/// As FidelityFX has it, the thread that presents the generated frame at its moment spins
+/// until then. Looked at a thousand times in the title's dormitory on an i9-12900H (2026-11-28)
+/// it took 72 % of a processor, 51 % of the looks in `NtWaitForSingleObject` and 39 % in
+/// `RtlQueryPerformanceCounter`, for 26 frames shown a second: a core kept busy with waiting,
+/// in a laptop whose firmware holds every core's clock down for the heat. With the hybrid
+/// spin and the wait on the fence it sleeps (less exact a moment, FidelityFX says, and less
+/// power).
+fn pacing_sleeps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FSR_PACING_SLEEP").is_none_or(|v| v != "0"))
 }
 
 type FrameGenerationCallback = unsafe extern "C" fn(params: *mut Header, user: *mut c_void) -> u32;
@@ -436,6 +479,25 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
+    if pacing_sleeps() {
+        let mut tuning = FramePacingTuning {
+            safety_margin_ms: 0.1,
+            variance_factor: 0.1,
+            allow_hybrid_spin: true,
+            hybrid_spin_time: 2,
+            allow_wait_on_fence: true,
+        };
+        let mut set = ConfigureSwapChainKeyValue {
+            header: Header::new(CONFIGURE_SWAPCHAIN_KEYVALUE_DX12),
+            key: SWAPCHAIN_KEY_FRAMEPACINGTUNING,
+            value: 0,
+            pointer: (&raw mut tuning).cast(),
+        };
+        // SAFETY: the swap chain's context, just made, and a filled description that lives
+        // through the call (the tuning is copied by it).
+        let code = unsafe { (ffx.configure)(&mut *context, (&raw mut set).cast()) };
+        tracing::info!(code, "FSR 3 frame generation: the pacing thread may sleep (VICTORY_FSR_PACING_SLEEP=0: it spins, as FidelityFX has it)");
+    }
     *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
@@ -867,6 +929,13 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, hudless_color), 64);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, generation_rect), 120);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, frame_id), 136);
+        // ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 and FfxApiSwapchainFramePacingTuning.
+        assert_eq!(size_of::<ConfigureSwapChainKeyValue>(), 40);
+        assert_eq!(std::mem::offset_of!(ConfigureSwapChainKeyValue, pointer), 32);
+        assert_eq!(std::mem::offset_of!(FramePacingTuning, allow_hybrid_spin), 8);
+        assert_eq!(std::mem::offset_of!(FramePacingTuning, hybrid_spin_time), 12);
+        assert_eq!(std::mem::offset_of!(FramePacingTuning, allow_wait_on_fence), 16);
+        assert_eq!(size_of::<FramePacingTuning>(), 20);
         assert_eq!(size_of::<ConfigureFrameGeneration>(), 144);
         assert_eq!(std::mem::offset_of!(PrepareV2, command_list), 32);
         assert_eq!(std::mem::offset_of!(PrepareV2, frame_time_delta), 64);

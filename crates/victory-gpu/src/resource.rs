@@ -758,6 +758,11 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    /// Its width, height and depth in texels.
+    pub(crate) fn extent(&self) -> [u32; 3] {
+        [self.width, self.height, self.depth]
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1527,20 +1532,28 @@ pub(crate) fn want_level(this: This, first: u32) {
 /// atlas it placed in memory, a 2048x2048 block-compressed texture, level by
 /// level and at places of level 0: a host copy that began at 1024x1024 would
 /// take them at the wrong level and place. Nothing without the cap.
+///
+/// Whether a host copy was let go for that: the one made next has nothing in it yet, in a list
+/// that may have recorded the upload of the one before, and the caller has it filled from
+/// title memory before the card's copy (`crate::texture::upload_again`). (Not filled, what the
+/// title copied out of a skin's texture for a character's bake was whatever lay in the new
+/// copy's block: arms in green, a face in coloured noise, 2026-11-28.)
 #[cfg(windows)]
-pub(crate) fn whole_for_copies(this: This) {
+pub(crate) fn whole_for_copies(this: This) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() || level_cap().is_none() {
-        return;
+        return false;
     }
     let r = resource(this);
     if r.desc.dimension == BUFFER || r.host.uncapped.swap(true, Relaxed) {
-        return;
+        return false;
     }
     UNCAPPED.fetch_add(1, Relaxed);
+    let had = r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     // The level its views start at, or all of it if none is known.
     let first = r.host.wanted.load(Relaxed).min(crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX));
     want_level(this, if first == u32::MAX { 0 } else { first });
+    had && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
 /// Title textures [`whole_for_copies`] took out of [`level_cap`], since the

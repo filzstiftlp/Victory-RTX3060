@@ -27,7 +27,7 @@
 #   a warm that is running  (scripts\warm-all.ps1) is stopped first, and started again when the title ends: the
 #                           pipelines the title has created and that are not made yet are made ahead then, with
 #                           nothing to remember (-NoWarm: not)
-#   the title's process     is ended twenty seconds after its window went, if it has stayed
+#   the title's process     is ended two seconds after its window went, if it has stayed (its sound with it)
 #   the RTX, not the Iris   the layer makes its device on the system's first adapter, which on a laptop is the
 #                           one the panel hangs on. Windows puts the card first for a program whose graphics
 #                           preference says "high performance": that is set here for the layer's own program
@@ -66,6 +66,37 @@ param(
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
+
+# The layer being built (a script that waited for the title to end and builds it and translates the shaders
+# again leaves its process id in this file while it does): the title starts when that is done.
+$building = Join-Path $env:LOCALAPPDATA 'victory\building.txt'
+if (Test-Path $building) {
+    $by = [int]((Get-Content $building -TotalCount 1) -replace '\D.*$', '')
+    if ($by -and (Get-Process -Id $by -ErrorAction SilentlyContinue)) {
+        Write-Host 'Se estan compilando mejoras de la capa (unos minutos). El juego se abre solo al terminar.'
+        Write-Host 'The layer is being built (a few minutes). The title starts by itself when that is done.'
+        while ((Test-Path $building) -and (Get-Process -Id $by -ErrorAction SilentlyContinue)) { Start-Sleep -Seconds 3 }
+    } else { Remove-Item $building -ErrorAction SilentlyContinue }
+}
+
+# A preload under way (the F1 menu's PRELOAD SHADERS, `victory preload`: every shader translated and every
+# pipeline made ahead, hours the first time) starts the title itself when it is done. Not beside it: the title
+# would run at a few frames a second, and the stop of a running warm below ended the 13 processes the preload
+# works with, which noted the pipelines they were making as bad ones (2026-11-28 10:25).
+$preloading = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match '\spreload(\s|$)' })
+if ($preloading -and $env:VICTORY_PRELOAD -ne '1') {
+    $done = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'victory\logs\victory-nvidia-*.log') -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 3 |
+        ForEach-Object { Get-Content $_.FullName | Where-Object { $_ -match '^# preload: (\d+ of \d+), \d+ s' } | Select-Object -Last 1 } |
+        Select-Object -First 1
+    Write-Host 'Hay una precarga de sombreadores en marcha: el juego se abre solo cuando termine.'
+    Write-Host 'Para jugar ya, cierra la ventana de la precarga (lo hecho se guarda y sigue otro dia) y vuelve a abrir esto.'
+    Write-Host 'A preload is under way: the title starts by itself when it is done. To play now, close its window first.'
+    if ($done) { Write-Host ($done -replace '^# preload: ', 'Va por: ') }
+    Start-Sleep -Seconds 12
+    return
+}
 
 # A warm that is making pipelines ahead keeps every CPU thread busy: not beside the title.
 $warming = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" -ErrorAction SilentlyContinue |
@@ -179,28 +210,41 @@ if (-not $More.ContainsKey('VICTORY_CARD_ROOM_FOR_TARGETS_MB')) { $More.VICTORY_
 if (-not $More.ContainsKey('VICTORY_TEXTURE_ROOM_PERCENT')) { $More.VICTORY_TEXTURE_ROOM_PERCENT = '94' }
 if (-not $Log) { $Log = if ($Sample) { 'info' } else { 'warn' } }
 if (-not $More.ContainsKey('VICTORY_LOG')) { $More.VICTORY_LOG = $Log }
+# The F1 menu starts the title again (SAVE AND RESTART, PRELOAD SHADERS) through this launcher. Through
+# play-foxhound.ps1 alone, as it was, every switch above was cleared and, with no console saved by the menu,
+# the Series X profile started, which a 6 GB card cannot hold (a PRELOAD SHADERS of 2026-11-28 was about to).
+if (-not $More.ContainsKey('VICTORY_MENU_PLAY')) {
+    $again = "-Build $Build"
+    if ($NoWarm) { $again += ' -NoWarm' }
+    if ($Sample) { $again += " -Sample '$($Sample -replace "'", "''")'" }
+    $More.VICTORY_MENU_PLAY = $PSCommandPath
+    $More.VICTORY_MENU_ARGS = $again
+}
 $passed.More = $More
 
-# Beside the title, a process of its own that looks every five seconds:
+# Beside the title, a process of its own that looks every second:
 # - Closing the title's window does not always end its process: it has stayed, without a window and with its
-#   17 GB of memory, until it was ended by hand (three times of five on 2026-11-27). Twenty seconds after the
-#   window went, the process is ended here.
-# - With -Sample, the numbers are noted.
+#   17 GB of memory, until it was ended by hand (three times of five on 2026-11-27), and while it stays its
+#   sound plays on. Two seconds after the window went, the process is ended here (it was twenty: the title's
+#   sound went on for as long after the window had closed).
+# - With -Sample, the numbers are noted every five seconds.
 $job = Start-Job -ArgumentList $Sample -ScriptBlock {
         param($file)
         $before = $null
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $title = 0   # the title's process, once it has shown a window
         $gone = 0    # looks since that window went
+        $looks = 0
         while ($true) {
-            Start-Sleep -Seconds 5
+            Start-Sleep -Seconds 1
+            $looks++
             $shown = Get-Process victory -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
             if ($shown) { $title = $shown.Id; $gone = 0 }
             elseif ($title -and (Get-Process -Id $title -ErrorAction SilentlyContinue)) {
                 $gone++
-                if ($gone -ge 4) { Stop-Process -Id $title -Force -ErrorAction SilentlyContinue; $title = 0; $gone = 0 }
+                if ($gone -ge 2) { Stop-Process -Id $title -Force -ErrorAction SilentlyContinue; $title = 0; $gone = 0 }
             }
-            if (-not $file) { continue }
+            if (-not $file -or $looks % 5) { continue }
             $p = if ($shown) { $shown } else { Get-Process victory -ErrorAction SilentlyContinue | Sort-Object StartTime | Select-Object -Last 1 }
             if (-not $p) { $before = $null; continue }
             # How many CPU threads the layer kept busy since the last look, how busy the whole PC is, and its
