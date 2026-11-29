@@ -568,6 +568,12 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// The pass these targets make ([`crate::passes::of`]): its place in the counts, and
+    /// whether its draws are left out.
+    pass: u16,
+    pass_out: bool,
+    /// The height of one of the pass's squares, if it is the four of a depth alone (0: not).
+    pass_square: u32,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
     /// Whether `targets` have already been transitioned to `RENDER_TARGET`
@@ -676,6 +682,18 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
+    }
+
+    /// Whether the draw about to be recorded is of a pass left out for speed
+    /// ([`crate::passes`]); counted there by its pass either way.
+    fn left_out(&self) -> bool {
+        crate::passes::wanted()
+            && crate::passes::draw(
+                self.pass,
+                self.pass_out,
+                self.pass_square,
+                self.viewports.first().map_or(0.0, |v| v.TopLeftY),
+            )
     }
 }
 
@@ -1775,6 +1793,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        if crate::passes::wanted() {
+            (self.pass, self.pass_out, self.pass_square) = crate::passes::of(&self.targets, self.depth);
+        }
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
@@ -4808,6 +4829,9 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
+        if self.left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -5288,6 +5312,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -5482,6 +5509,9 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
+        if self.left_out() {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -5612,6 +5642,10 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
+        // (a draw of a pass left out is told as run: it is not one the host could not run)
+        if kind != DISPATCH && self.left_out() {
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
