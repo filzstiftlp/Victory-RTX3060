@@ -39,7 +39,29 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> Result<(), ShaderError> {
         nop,
         &[0x740..0x748, 0x74c..0x754, 0x75c..0x760, 0x770..0x774],
     );
+    if !local_lights() {
+        // 0x6a0, `v_cmpx_eq_u32 exec, 0, v10`, keeps the tiles no local light reaches for the
+        // first list; 0x704 gives what it left to the second. As a no-op every tile of water
+        // is in the first list and the second is given none (its mask comes out empty).
+        code[0x6a0..0x6a4].copy_from_slice(&nop);
+    }
     Ok(())
+}
+
+/// Whether the tiles a local light reaches go to the second list, as the title has them
+/// (`VICTORY_WATER_LOCAL_LIGHTS=1`; unset: every tile to the first).
+///
+/// The first list is lit by `CS_TransmissionVolumetrics_Tiled`, the second by
+/// `..._Tiled_LocalLights`. On an RTX 3060 Laptop (2026-11-29, build 1.0.2.1, Series S
+/// profile) the tiles of the second came out with no light of the water's depth: dark
+/// blocks with stepped edges around what has a light of its own on the water (the mission's
+/// marker, the shore beside a road), in units of 8 by 4 tiles, while the water around them,
+/// all of the first list, was right. With `..._Tiled_LocalLights` left out the open water
+/// is the same; with `..._GenerateTiles` left out none of it has that light. Until the
+/// second program lights its tiles on 32-lane hosts they are given to the first: the water's
+/// own light everywhere, without what the local lights add to it.
+fn local_lights() -> bool {
+    std::env::var_os("VICTORY_WATER_LOCAL_LIGHTS").is_some_and(|v| v == "1")
 }
 
 fn inline_append(

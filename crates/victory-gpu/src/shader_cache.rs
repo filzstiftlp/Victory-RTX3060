@@ -67,6 +67,7 @@ fn build() -> [u8; 32] {
         for name in [
             "VICTORY_WAVE_WIDE",
             "VICTORY_WATER_VOLUME_PORTALS",
+            "VICTORY_WATER_LOCAL_LIGHTS",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
