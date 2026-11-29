@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# This fork is built on the PC it runs on (an i9-12900H): for that processor's instructions, not for any x86-64.
+# Measured by turns in one scene, A B A B (2026-11-29, victory-runs\lote-nativo.txt): 76.9 ms a frame against
+# 77.6, less than two runs of one build differ by; the heaps' records on the submitting thread 3.4 to 3.7 ms
+# against 5.0 to 5.5. Kept for that. A program built with it does not start on a processor without AVX2.
+[build]
+rustflags = ["-C", "target-cpu=native"]

@@ -224,6 +224,16 @@ if (-not $More.ContainsKey('VICTORY_STORE_BESIDE')) { $More.VICTORY_STORE_BESIDE
 # frame as a whole moved less than two runs as they are differ by (72.3 and 65.5 ms of the submitting thread
 # for as many draws at the same clock), so this is those 2.6 ms and no more that was seen.
 if (-not $More.ContainsKey('VICTORY_ASK_FIRST')) { $More.VICTORY_ASK_FIRST = '1' }
+# The title's threads where the system puts them (crates\victory-hle\src\modules\kernel.rs,
+# SetThreadGroupAffinity; the tree passes on what the title asks for). The title keeps its threads to the
+# console's sixteen processors by number, and on an i9-12900H those are the six fast cores' twelve threads and
+# four of the slow cores: its eight workers of processors 0 to 7 share four cores two by two, and one thread
+# busy three quarters of the time is kept to processor 13, a slow core (victory-runs\place.ps1 -List,
+# 2026-11-29). By turns in one scene, A B A B (victory-runs\lote-hilos.txt): the submitting thread's work a
+# frame, set to as many draws and the same clock, 61.2 and 68.0 ms without the pinning against 65.3 and 69.3
+# with it. Two to six percent, with two runs a side whose scenes differed: small, and not sure.
+# -More @{VICTORY_TITLE_CPUS=''} is the tree's way.
+if (-not $More.ContainsKey('VICTORY_TITLE_CPUS')) { $More.VICTORY_TITLE_CPUS = 'all' }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
 # A least light under the estimate of the indirect light (crates\victory-gpu\src\ambient.rs): the estimate is
 # made of what the picture's own surfaces send out, and a room or a street that only lamps light sends out
