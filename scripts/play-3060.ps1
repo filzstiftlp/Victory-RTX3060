@@ -217,6 +217,13 @@ if (-not $More.ContainsKey('VICTORY_HOME')) {
 # cell (RTX 3090 Ti, Ryzen 9 9950X3D); the title's threads are a third of a frame here too. Not measured on this
 # PC yet: -More @{VICTORY_STORE_BESIDE=''} is the tree's way.
 if (-not $More.ContainsKey('VICTORY_STORE_BESIDE')) { $More.VICTORY_STORE_BESIDE = '1' }
+# A submission's one asking of the write watch begun on a thread of its own beside the planning of the steps done
+# on the card (crates\victory-gpu\src\watch.rs, `first`; the tree has it off unless asked for). Six runs one after
+# the other through the same minute of the boat's cinematic, 2026-11-29 (victory-runs\lote2.txt): the asking
+# took 5.6 ms of the submitting thread's frame with it and 7.8 to 8.9 in the five without (8.2 the mean); the
+# frame as a whole moved less than two runs as they are differ by (72.3 and 65.5 ms of the submitting thread
+# for as many draws at the same clock), so this is those 2.6 ms and no more that was seen.
+if (-not $More.ContainsKey('VICTORY_ASK_FIRST')) { $More.VICTORY_ASK_FIRST = '1' }
 if (-not $More.ContainsKey('VICTORY_AMBIENT_FLOOR')) { $More.VICTORY_AMBIENT_FLOOR = '0.5' }
 # A least light under the estimate of the indirect light (crates\victory-gpu\src\ambient.rs): the estimate is
 # made of what the picture's own surfaces send out, and a room or a street that only lamps light sends out
