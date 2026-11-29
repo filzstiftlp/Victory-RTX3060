@@ -11144,6 +11144,8 @@ impl Host {
                 format,
                 (texture, state_u32),
                 composed && overlay.is_some(),
+                // (The interface's plane as it was composed, back in its state.)
+                planes.filter(|_| composed).map(|(over, over_state, _, over_fmt)| (over, over_state.0 as u32, over_fmt)),
                 video,
             );
             copy.close();

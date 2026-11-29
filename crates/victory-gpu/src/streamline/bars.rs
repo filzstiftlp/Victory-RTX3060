@@ -24,11 +24,26 @@
 //! frame has what is presented there, the bars and whatever the interface draws on them. Nothing
 //! else changes: the copy is read by frame generation alone.
 //!
-//! Not looked at in the game yet (2026-11-28): written from FidelityFX's published source and
-//! the pictures above.
+//! That alone did not do it for the title's own cutscenes (2026-11-29): of 45 pictures of them
+//! with the copy in use, 5 still had rows of faint dashes in the bars, up to 20 of 255, and one,
+//! at a cut from one shot to the next, a band of 108 of 255 a third of the picture wide. On
+//! Series S the bars are not in the colour without the interface at all: they are drawn in the
+//! interface's plane, opaque, over a scene that is rendered whole underneath, and the colour
+//! without the interface is the scene's plane. FidelityFX takes the presented pixel wherever the
+//! two differ, which is everywhere under the bars but where the hidden scene is black itself:
+//! there the two are the same, and the generated frame has what is interpolated from the hidden
+//! scene of the frame before and after (at a cut, half of the shot before).
+//!
+//! So, with the interface's plane at hand, the copy is told apart from what is presented wherever
+//! that plane covers the scene by half or more and FidelityFX would not take the presented pixel
+//! by itself (`told`: none of the three is a tenth apart from what is presented, in linear light):
+//! there the copy has what is presented with its blue moved (8 of 255 up, or a fifth down). What
+//! is presented is worked out as [`crate::compose`] does it, rounded as the back buffer rounds
+//! it. Under an interface that covers the scene the generated frame is then the presented one,
+//! pixel for pixel, whatever the scene underneath is; elsewhere nothing changes.
 //!
 //! `VICTORY_FSR_BARS=<percent of the height at each end>`: 20 unless set; 50 is the whole
-//! picture; 0: no copy, as before.
+//! picture; 0: no copy, as before (neither of the two).
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -38,16 +53,32 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{PCSTR, s};
+use windows::core::{Interface, PCSTR, s};
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=3, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
-cbuffer Ends : register(b0) { uint rows; };
+Texture2D<float4> over : register(t1);
+SamplerState smooth_ : register(s0);
+// `rows`: the rows at each end looked at for black bars; `covered`: the interface's plane is at
+// t1; `levels`: the steps the back buffer rounds a colour to (255 for eight bits; 0: not rounded).
+cbuffer Ends : register(b0) { uint rows; uint covered; float levels; };
 [RootSignature(RS)]
 float4 vs(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float linear1(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow(abs((c + 0.055) / 1.055), 2.4);
+}
+// Whether FidelityFX takes the presented `p` by itself where the colour without the interface
+// is `s`: its `CalculateStaticContentFactor` is 1 where one of the three is a tenth apart in
+// linear light (0.85 of the other here, for what the two shaders round differently).
+bool told(float3 s, float3 p) {
+    float3 a = float3(linear1(s.r), linear1(s.g), linear1(s.b));
+    float3 b = float3(linear1(p.r), linear1(p.g), linear1(p.b));
+    float3 hi = max(a, b), lo = min(a, b);
+    return (hi.r > 0 && lo.r <= 0.85 * hi.r) || (hi.g > 0 && lo.g <= 0.85 * hi.g) || (hi.b > 0 && lo.b <= 0.85 * hi.b);
 }
 [RootSignature(RS)]
 float4 ps(float4 at : SV_Position) : SV_Target {
@@ -55,6 +86,23 @@ float4 ps(float4 at : SV_Position) : SV_Target {
     scene.GetDimensions(width, height);
     float4 s = scene.Load(int3(at.xy, 0));
     uint y = (uint)at.y;
+    if (covered != 0) {
+        // The interface over the scene, as `compose` puts it (premultiplied), rounded as the
+        // back buffer rounds it.
+        float4 o = over.SampleLevel(smooth_, at.xy / float2(width, height), 0);
+        float cover = saturate(o.a);
+        if (cover >= 0.5) {
+            float3 p = saturate(o.rgb + s.rgb * (1 - cover));
+            if (levels > 0) p = floor(p * levels + 0.5) / levels;
+            if (!told(s.rgb, p)) {
+                // The scene underneath is of the interface's own colour (black under a black
+                // bar): told apart by its blue, so that the presented pixel is what is shown.
+                s.rgb = p;
+                s.b = p.b < 0.25 ? p.b + 8.0 / 255.0 : p.b * 0.8;
+                return s;
+            }
+        }
+    }
     if ((y < rows || y + rows >= height) && !any(s.rgb)) {
         // A bar's row is black from end to end: looked at in eight places across it, so that a
         // black spot of the scene itself (a night sky beside a lamp) is left to be interpolated.
@@ -89,9 +137,12 @@ struct Marker {
     /// What the copies were made for.
     size: [u32; 2],
     format: DXGI_FORMAT,
-    /// Each copy with the heap of the view of the texture it is drawn from.
+    /// Each copy with the heap of the views it is drawn from: the colour without the interface,
+    /// then the interface's plane (or none).
     slots: Vec<(ID3D12Resource, ID3D12DescriptorHeap)>,
     next: usize,
+    /// From one view of a heap to the next.
+    step: usize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; used under the lock.
@@ -154,26 +205,42 @@ fn make(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::
             )?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
+                NumDescriptors: 2,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
             slots.push((texture.ok_or_else(windows::core::Error::empty)?, views));
         }
-        Ok(Marker { root, pso, size, format, slots, next: 0 })
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        Ok(Marker { root, pso, size, format, slots, next: 0, step })
+    }
+}
+
+/// The steps a back buffer of `format` rounds a colour to, for the shader to round as it does;
+/// 0: not rounded (a float format, or one not known here).
+fn levels(format: DXGI_FORMAT) -> f32 {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => 255.0,
+        DXGI_FORMAT_R10G10B10A2_UNORM => 1023.0,
+        _ => 0.0,
     }
 }
 
 /// Into `list` (our present's, open): a copy of `source`, the colour without the interface,
 /// which is in `state` as the list runs and stays in it, with what is black near the top and
-/// the bottom marked. The copy and the state it is left in; `None` if this is turned off, the
-/// texture is typeless, or the copy could not be made: then `source` itself is given to
-/// FidelityFX, as before.
+/// the bottom marked, and what `overlay` covers told apart from what is presented. `overlay` is
+/// the interface's plane where it is composed over `source` for the back buffer of format
+/// `back`: the texture, its state as the list runs (it stays in it) and the format it is read
+/// in. The copy and the state it is left in; `None` if this is turned off, the texture is
+/// typeless, or the copy could not be made: then `source` itself is given to FidelityFX, as
+/// before.
 pub(super) fn marked(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     source: &ID3D12Resource,
     state: u32,
+    overlay: Option<(&ID3D12Resource, u32, DXGI_FORMAT)>,
+    back: DXGI_FORMAT,
 ) -> Option<(ID3D12Resource, u32)> {
     let percent = percent();
     if percent == 0 || FAILED.load(Relaxed) {
@@ -198,7 +265,8 @@ pub(super) fn marked(
                     ?size,
                     format = format.0,
                     percent,
-                    "FSR 3 frame generation: what is black near the top and the bottom of the colour without the interface is marked, so that black bars stay as they are presented (VICTORY_FSR_BARS=0: not)"
+                    interface_plane = overlay.is_some(),
+                    "FSR 3 frame generation: what is black near the top and the bottom of the colour without the interface is marked, and what the interface's plane covers is told apart from what is presented, so that black bars stay as they are presented (VICTORY_FSR_BARS=0: not)"
                 );
                 *guard = Some(m);
             }
@@ -215,23 +283,34 @@ pub(super) fn marked(
     let (target, views) = &m.slots[slot];
     let state = D3D12_RESOURCE_STATES(state as i32);
     let sampled = state.contains(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    // (The interface's plane as it is, never the texture the copy is made of.)
+    let overlay = overlay.filter(|(o, ..)| o.as_raw() != source.as_raw());
+    let over_state = overlay.map(|(_, s, _)| D3D12_RESOURCE_STATES(s as i32));
+    let over_sampled = over_state.is_none_or(|s| s.contains(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
     let rows = size[1] * percent / 100;
-    // SAFETY: an open list; live textures in the states told; the view is made in a heap no
+    let view = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    // SAFETY: an open list; live textures in the states told; the views are made in a heap no
     // present in flight reads (the ring is longer than the presents ahead of the card).
     unsafe {
-        device.CreateShaderResourceView(
-            Some(source),
-            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
-            }),
-            views.GetCPUDescriptorHandleForHeapStart(),
-        );
+        let first = views.GetCPUDescriptorHandleForHeapStart();
+        device.CreateShaderResourceView(Some(source), Some(&view(format)), first);
+        // (Without a plane, a view of nothing: it is not read, `covered` is 0.)
+        let second = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + m.step };
+        match overlay {
+            Some((over, _, over_format)) => device.CreateShaderResourceView(Some(over), Some(&view(over_format)), second),
+            None => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&view(DXGI_FORMAT_R8G8B8A8_UNORM)), second),
+        }
         let mut before = vec![crate::host::transition(target, READ, D3D12_RESOURCE_STATE_RENDER_TARGET)];
         if !sampled {
             before.push(crate::host::transition(source, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+        }
+        if let (Some((over, ..)), Some(over_state), false) = (overlay, over_state, over_sampled) {
+            before.push(crate::host::transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
         }
         list.ResourceBarrier(&before);
         let rtv = host.rtv(Some(target), None);
@@ -241,6 +320,8 @@ pub(super) fn marked(
         list.SetPipelineState(&m.pso);
         list.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
         list.SetGraphicsRoot32BitConstant(1, rows, 0);
+        list.SetGraphicsRoot32BitConstant(1, u32::from(overlay.is_some()), 1);
+        list.SetGraphicsRoot32BitConstant(1, levels(back).to_bits(), 2);
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.RSSetViewports(&[D3D12_VIEWPORT { Width: size[0] as f32, Height: size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
@@ -249,7 +330,29 @@ pub(super) fn marked(
         if !sampled {
             after.push(crate::host::transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, state));
         }
+        if let (Some((over, ..)), Some(over_state), false) = (overlay, over_state, over_sampled) {
+            after.push(crate::host::transition(over, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, over_state));
+        }
         list.ResourceBarrier(&after);
     }
     Some((target.clone(), READ.0 as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The marking shader compiles (the compiler alone, no device).
+    #[test]
+    fn the_shader_compiles() {
+        compile(s!("vs"), s!("vs_5_1")).expect("the vertex shader");
+        compile(s!("ps"), s!("ps_5_1")).expect("the pixel shader");
+    }
+
+    #[test]
+    fn the_back_buffer_rounds_to_its_bits() {
+        assert_eq!(levels(DXGI_FORMAT_R8G8B8A8_UNORM), 255.0);
+        assert_eq!(levels(DXGI_FORMAT_R10G10B10A2_UNORM), 1023.0);
+        assert_eq!(levels(DXGI_FORMAT_R16G16B16A16_FLOAT), 0.0);
+    }
 }

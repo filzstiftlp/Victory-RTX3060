@@ -584,6 +584,11 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// but FSR 3 is deliberately not gated on it: retiring the context at every
 /// cutscene and re-arming it later cost frames and often left generation off
 /// for the rest of the run. The letterbox borders are accepted for now.
+///
+/// `overlay`: with `two_planes`, the interface's plane as it was composed over `base` (the
+/// texture, its state, the format it is read in), for [`bars`]: a cutscene's black bars are drawn
+/// in it, and the scene underneath shows in them in a generated frame where it is black itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     device: &ID3D12Device,
     swap_chain: &IDXGISwapChain3,
@@ -592,6 +597,7 @@ pub(crate) fn before_present(
     format: DXGI_FORMAT,
     base: (&ID3D12Resource, u32),
     two_planes: bool,
+    overlay: Option<(&ID3D12Resource, u32, DXGI_FORMAT)>,
     _video: bool,
 ) {
     // Always generate: no movie retire, no held-off presents.
@@ -743,10 +749,14 @@ pub(crate) fn before_present(
     }
     let on = prepared && wanted;
     // Black bars (a cutscene's, above and below its picture) are the same in the colour without the
-    // interface and in what is presented: FidelityFX took them for scene, and a generated frame had rows
-    // of the picture in them where the frame before and after it had black (`bars`).
+    // interface and in what is presented, or drawn in the interface's plane over a scene that is black
+    // itself there: FidelityFX took them for scene, and a generated frame had rows of the picture in them
+    // where the frame before and after it had black (`bars`).
     let hudless = match hudless {
-        Some((texture, state)) if on => Some(super::bars::marked(device, list, &texture, state).unwrap_or((texture, state))),
+        Some((texture, state)) if on => {
+            let overlay = overlay.filter(|_| two_planes);
+            Some(super::bars::marked(device, list, &texture, state, overlay, format).unwrap_or((texture, state)))
+        }
         other => other,
     };
     let mut configure = ConfigureFrameGeneration {
