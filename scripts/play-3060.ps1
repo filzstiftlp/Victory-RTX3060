@@ -251,7 +251,14 @@ if (-not $More.ContainsKey('VICTORY_AMBIENT_MIN')) { $More.VICTORY_AMBIENT_MIN =
 # again: 7,443 slots due, the oldest for 1,137 frames, where with it 0 to 57 were. The patchwork was seen
 # with 20,000 slots waiting and "no room": slots that go on showing what they showed while their texture
 # waits, which is the want of room itself and not this. It is back.)
-if (-not $More.ContainsKey('VICTORY_LEVELS_MAX_KB')) { $More.VICTORY_LEVELS_MAX_KB = '1024' }
+# (From 1024 to 256 on 2026-11-29. With 1024 the card was over its line again after the merge of that day, in
+# the boat's cinematic of the first mission: "5189 MB in use ... no room, new textures wait" at the end of a
+# run, and a patch of the shore's sand drawn black in two runs of two (a face in a third). One run each through
+# the same four minutes: 512 ended 13 MB under the line and 256 93 MB under it ("room"), both with the sand
+# there; the frame took 81.8 and 81.6 ms against 91.7, which one run each does not settle. At 256 KiB a
+# block-compressed texture shows from 512x512; faces and clothes in the cinematic's close shots, rendered at
+# 960x540, look the same in the pictures kept (t0-1024, t1-512, t2-256 of that morning).)
+if (-not $More.ContainsKey('VICTORY_LEVELS_MAX_KB')) { $More.VICTORY_LEVELS_MAX_KB = '256' }
 # - VICTORY_POOL_SMALL=1: host copies whose first level is 64 KiB or less lie at multiples of 4 KiB in their
 #   block. play-foxhound.ps1 has 0 (every texture at a multiple of 64 KiB) since the device losses of an AMD
 #   card, which read such a texture past the end of its piece. Most host copies here are of a few small levels
